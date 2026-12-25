@@ -14,6 +14,7 @@ from pipeline.common.rig import Trajectory, load_rig, frame_table
 from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
+from pipeline.groundtex import flatfield
 
 C = 0.04
 N = 256
@@ -22,6 +23,8 @@ G = 8
 W = Path(os.getenv("GT_WORK", "work/groundtex"))
 OUT = Path(os.getenv("GT_OUT", "scene/stitched-opt-v4/ground"))
 ROAD = Path("scene/road-stitched-v2")
+FLAT = os.getenv("GT_FLATFIELD") == "1"
+FLAT_PITCH = 0.20
 from pipeline.common.cams import CAMS
 from pipeline.common.holdout import held
 cv.setNumThreads(1)
@@ -286,22 +289,90 @@ def image(c, n, half):
     )
 
 
+@lru_cache(1)
+def flatfields():
+    path = W / "flatfield.npz"
+    if not (FLAT and path.exists()):
+        return None
+    with np.load(path) as f:
+        names = f["names"].tolist()
+        photos = zip(f["cams"], f["frames"], f["levels"])
+        return dict(zip(names, f["fields"])), {(names[c], int(n)): v for c, n, v in photos}
+
+
+@lru_cache(1)
+def driven_line():
+    """Tree over the driven line, its points, metres along it and its unit direction."""
+    tr = inputs()[0]
+    xy = tr.T_world_ego(np.arange(tr.t[0], tr.t[-1], 0.02))[:, :2, 3]
+    keep = [0]
+    for k, p in enumerate(xy):
+        if np.linalg.norm(p - xy[keep[-1]]) > 0.1:
+            keep.append(k)
+    xy = xy[keep]
+    if len(xy) < 2:
+        return None
+    ahead = np.gradient(xy, axis=0)
+    ahead /= np.linalg.norm(ahead, axis=1, keepdims=True)
+    return cKDTree(xy), xy, np.r_[0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))], ahead
+
+
+def road_position(xy):
+    """Metres along the driven line and metres to its left."""
+    tree, line, metres, ahead = driven_line()
+    k = tree.query(xy)[1]
+    away = xy - line[k]
+    return metres[k] + (away * ahead[k]).sum(-1), ahead[k, 0] * away[..., 1] - ahead[k, 1] * away[..., 0]
+
+
+@lru_cache(1)
+def roadgain_grid():
+    path = W / "flatfield.npz"
+    if not (FLAT and path.exists()):
+        return None
+    with np.load(path) as f:
+        return f["road"]
+
+
+def roadgain(origin, size, cell):
+    """Gain of the contrast limit over an export tile. It is smooth, so sample it coarsely."""
+    n = 33
+    at = (np.arange(n) + 0.5) * size / n
+    xx, yy = np.meshgrid(origin[0] + at * cell, origin[1] + at * cell)
+    log = flatfield.on_road(roadgain_grid(), *road_position(np.stack((xx, yy), -1)))
+    return cv.resize(np.exp(log).astype("f"), (size, size), interpolation=cv.INTER_LINEAR)
+
+
+def flatgain(c, n, uv):
+    """Log gain of the fitted light correction at image positions in [0, 1]^2, or None when it is off."""
+    flat = flatfields()
+    if flat is None:
+        return None
+    fields, levels = flat
+    log = flatfield.evaluate(fields[c], uv)
+    if (c, n) in levels:
+        log = log + (flatfield.terms(uv) @ levels[c, n])[:, None]
+    return log
+
+
 @lru_cache(24)
 def gainmap(c, n):
     ph = inputs()[2]
     i, g, v = ph.params(c, n)
     x, y = np.meshgrid((np.arange(65) + 0.5) / 65, (np.arange(49) + 0.5) / 49)
-    gain = np.exp(
-        np.clip(g + basis(np.stack([x, y], -1).reshape(-1, 2)) @ v, -0.65, 0.65)
-    ).reshape(49, 65, 3)
-    return gain[:, :, ::-1].astype("f")
+    uv = np.stack([x, y], -1).reshape(-1, 2)
+    log = np.clip(g + basis(uv) @ v, -0.65, 0.65)
+    flat = flatgain(c, n, uv)
+    if flat is not None:
+        log = log + flat
+    return np.exp(log).reshape(49, 65, 3)[:, :, ::-1].astype("f")
 
 
-def photo(r, uv, half):
+def photo(r, uv, half, source=None):
     c = r["cam"]
     n = r["n"]
     cam = inputs()[1][c]
-    raw = sam(image(c, n, half), uv, cam)
+    raw = sam(image(c, n, half) if source is None else source, uv, cam)
     gain = sam(
         gainmap(c, n),
         uv.clip(
@@ -367,8 +438,74 @@ def coarse(r):
         * (0.88 + 0.12 * sem)
         * np.clip(0.93 + 0.025 * sharp, 0.93, 1.12)
     )
+    # Unlit pixels, such as the strip behind the bumper's shadow, only hold amplified noise: prefer a lit look.
+    dark = flatgain(c, n, (uv.reshape(-1, 2) / [cam.width, cam.height]).clip(0, 1)) if FLAT else None
+    if dark is not None:
+        q = q * np.exp(-np.maximum(dark.mean(1), 0)).reshape(q.shape)
     q = np.where(valid, q, 0).astype("f")
     return box, bgr, q, sem
+
+
+def flat_samples(r):
+    """Ground cells this observation sees on the road, with image position and log RGB."""
+    tr, rig, _ = inputs()
+    c, n = r["cam"], r["n"]
+    cam = rig[c]
+    if n not in files(c, "road"):
+        return None
+    (x, y, w, h), pos, ra = footprint(r)
+    lo = np.floor(np.array([x, y]) * C / FLAT_PITCH).astype(int)
+    hi = np.ceil(np.array([x + w, y + h]) * C / FLAT_PITCH).astype(int)
+    ix, iy = np.meshgrid(np.arange(lo[0], hi[0]), np.arange(lo[1], hi[1]))
+    xy = (np.stack((ix, iy), -1) + 0.5) * FLAT_PITCH
+    uv = ground_to_pixels(cam, tr, r["t"], xy, 40)[0].astype("f")
+    d = np.linalg.norm(xy - pos, axis=-1)
+    valid = cam.mask_at(uv) & (d < ra) & (d > 1.5)
+    for kind in ["road", "sky", "dyn", "remove"]:
+        if n not in files(c, kind):
+            continue
+        root = (
+            Path("maps/movers-v1/remove") if kind == "remove" else Path("masks") / kind
+        )
+        m = sam(np.uint8(cv.imread(str(root / c / f"{n:06d}.png"), -1) > 0), uv, cam, True)
+        valid &= (m > 0) if kind == "road" else (m == 0)
+    if not valid.any():
+        return None
+    im = cv.GaussianBlur(image(c, n, True), (0, 0), 1.5)
+    rgb = photo(r, uv, True, im).astype("f")[valid][:, ::-1]
+    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3)
+    cell = (ix[valid].astype("i8") << 32) + iy[valid]
+    return cell[keep], (uv[valid] / [cam.width, cam.height])[keep], np.log(rgb[keep] + 4)
+
+
+def fit_flatfields(workers):
+    tr = inputs()[0]
+    rows = schedule(tr.t[0], tr.t[-1])
+    with ThreadPoolExecutor(workers) as ex:
+        found = [(r, s) for r, s in zip(rows, ex.map(flat_samples, rows)) if s]
+    if not found:
+        raise ValueError("flat field needs road masks on the scheduled frames")
+    cell, uv, value = (np.concatenate([s[k] for _, s in found]) for k in range(3))
+    photo = np.concatenate([np.full(len(s[0]), k) for k, (_, s) in enumerate(found)])
+    cams = [CAMS.index(r["cam"]) for r, _ in found]
+    fields, levels, stats = flatfield.solve(cell, photo, cams, uv, value, len(CAMS))
+    raw, even = value.mean(1), value.mean(1) + (flatfield.terms(uv) * levels[photo]).sum(1)
+    for c in range(len(CAMS)):
+        mine = np.array(cams)[photo] == c
+        even[mine] += flatfield.evaluate(fields[c], uv[mine]).mean(1)
+    road = np.zeros((2, round(2 * flatfield.HALF / flatfield.ACROSS) + 1))
+    if driven_line():
+        iy = cell.astype("i4").astype("i8")
+        xy = (np.stack(((cell - iy) >> 32, iy), 1) + 0.5) * FLAT_PITCH
+        road = flatfield.restrain(photo, *road_position(xy), raw, even, driven_line()[2][-1])
+    tmp = W / "flatfield.tmp.npz"
+    np.savez(tmp, names=np.array(CAMS), fields=fields, cams=cams, frames=[r["n"] for r, _ in found], levels=levels, road=road)
+    tmp.replace(W / "flatfield.npz")
+    dump(W / "flatfield.json", stats)
+    flatfields.cache_clear()
+    roadgain_grid.cache_clear()
+    gainmap.cache_clear()
+    print("flatfield", json.dumps(stats), flush=True)
 
 
 def registration(old, rgb, valid):
@@ -596,6 +733,8 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         if guard is not None:
             accepted = guard(r, uv, ys - y, xs - x, k)
             out[ys[~accepted], xs[~accepted]] = 0
+    if roadgain_grid() is not None:
+        out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
     if grade is not None:
         grade(out, k, origin, cell)
     import io
@@ -630,6 +769,10 @@ def run(t0, t1, workers):
     obs = []
     manifest = {}
     phases = []
+    if FLAT and not (W / "flatfield.npz").exists():
+        if (W / "observations.json").exists():
+            raise ValueError("GT_FLATFIELD=1 needs a fresh GT_WORK: this state was built without it")
+        fit_flatfields(workers)
     if (W / "observations.json").exists():
         obs = read(W / "observations.json")
         prior = read(OUT / "ground.json")

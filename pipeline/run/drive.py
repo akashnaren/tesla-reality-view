@@ -544,6 +544,8 @@ def run(a):
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
             if k in ("inventory", "calibration"):
                 inputs["installed_rig"] = sig(HOME / "calib/rig.json")
+            if k == "atlas" and env.get("GT_FLATFIELD") == "1":
+                inputs["flatfield"] = True
             if k == "calibration":
                 inputs["installed_masks"] = sig(HOME / "calib/masks")
                 inputs["rig_mode"] = a.rig
