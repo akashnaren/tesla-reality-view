@@ -45,7 +45,9 @@ Keys: space play/pause, ←/→ 5 s (shift 30 s), ↑/↓ speed, 1 follow, 2 map
   Tesla-blue path ribbon from under the nose fading out ahead (about 14-75 m depending on speed), upright
   chevrons before turns, sky panorama from `map.json` or a procedural dawn-overcast sky, fog matched to the
   horizon. Night (moon button) grades splats dark blue, lights the road with two soft low beams and a red brake
-  glow, and turns on head and tail lamps.
+  glow, and turns on head and tail lamps. On a scene recorded at night (a dark `sky.jpg`) it only turns the lamps
+  up: the recording's colours are dark already. `bun run check:night` compares both cases with `main` (see
+  "Night toggle check").
 - **Cameras**: follow camera (see "Chase pose" below: 16.2 m from the car centre, 16.9° up, pitched down 11.6°,
   50° vertical field of view, car centred, horizon 28 % from the top). Drag orbits, wheel or
   pinch zooms, it eases back 1.4 s after release. Map view (heading-up, drag pans, zoom 35-1600 m, whole route
@@ -592,12 +594,23 @@ north-up for the whole-drive map (heading-up spins the world at 5x), heading-up 
 close passes without the path ribbon (it reads as a blue slab at that distance); HEVC rather than ProRes to
 keep the library under 15 GB on a nearly full disk.
 
+## Night toggle check
+
+`bun run check:night [--base <git ref>] [--out <dir>]` renders fixed chase poses of two scenes, one recorded by day
+and one at night, with the viewer of `--base` (default: the merge base with `origin/main`) and the working tree's,
+night toggle off and on. It writes the frames, labelled sheets and `metrics.json` to `out/night-check`, and fails if
+the toggle darkens the night recording or if any other frame differs from `--base` by a single code value. It uses
+`tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 17 minutes on 4 cores).
+
+Both scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
+the viewer's colour path, not reconstruction, camera noise, glare, or whether a real night panorama is recognised.
+
 ## Files
 
 `src/main.ts` app and render loop · `src/scene/` drive, rig, tile streaming, PLY/RSB codec, decode worker ·
 `src/render/` splat time shader, car, path ribbon and chevrons, sky, camera frusta · `src/camera/controller.ts`
 · `src/camera/paths.ts` scripted camera paths · `src/render/director.ts` director looks · `src/ui/` HUD and icons ·
-`tools/` synthetic scene, tile cache, car preparation, street names, shot capture (`capture.ts`, `shots/`) and
+`tools/` synthetic scene, tile cache, car preparation, street names, shot capture (`capture.ts`, `shots/`), the night toggle check (`night-check.ts`) and
 wipes (`wipe.ts`).
 
 ## Known gaps

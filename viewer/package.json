@@ -10,6 +10,7 @@
     "synth": "bun tools/make-synthetic-scene.ts",
     "cache": "bun tools/build-tile-cache.ts",
     "prepare-car": "bun tools/prepare-car.ts",
+    "check:night": "bun tools/night-check.ts",
     "cache:studio": "sh tools/cache-on-studio.sh"
   },
   "dependencies": {

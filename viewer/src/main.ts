@@ -721,6 +721,8 @@ class App {
     const surf = this.atlas?.surfaceAt(st.x, st.y);
     if (surf != null && Math.abs(surf - st.z) < 0.3) this.carDz += (surf - st.z - this.carDz) * Math.min(1, dt / 0.15);
     else this.carDz *= Math.max(0, 1 - dt / 0.3);
+    // the night look for a daytime recording; one made at night has the dark and its lamps in its colours already
+    const relight = this.sky.isNightScene ? 0 : this.night;
     const lightNight = this.sky.isNightScene ? Math.max(this.night, 0.85) : this.night;
     this.car.update(this.carDz ? { ...st, z: st.z + this.carDz } : st, lightNight, dt);
     // the chase pose is a function of drive time alone (smoothed heading, height and speed; see chasePose.ts)
@@ -735,7 +737,7 @@ class App {
     }
     this.frameInfo = framing(cam, st);
     this.sky.follow(cam);
-    this.sky.setNight(this.night);
+    this.sky.setNight(relight);
     // the cloud deck: over the camera's position (km), drifting slowly from the south-west
     this.sky.material.uniforms.clouds.value = this.sky.isNightScene ? 0 : CLOUDS;
     (this.sky.material.uniforms.cloudPos.value as THREE.Vector2).set(cam.position.x / 1000 + this.T * 0.004, cam.position.y / 1000 + this.T * 0.003);
@@ -780,9 +782,9 @@ class App {
     const day = this.sky.dayHorizon((c) => gradeColour(c, this.G));
     if (ph && P.sky > 0 && ph.sky.ready) day.lerp(gradeColour(ph.sky.horizon.clone(), this.G, { kFloor: this.G.grade.value.w }), P.sky);
     this.fogColor.setRGB(
-      day.r + (0.035 - day.r) * this.night,
-      day.g + (0.045 - day.g) * this.night,
-      day.b + (0.065 - day.b) * this.night,
+      day.r + (0.035 - day.r) * relight,
+      day.g + (0.045 - day.g) * relight,
+      day.b + (0.065 - day.b) * relight,
     );
     if (this.director) this.fogColor.lerp(this.director.dark, this.director.darkness);
     this.renderer.setClearColor(this.fogColor);
@@ -802,7 +804,7 @@ class App {
     }
     // 0.12 s fades inside the contract's 0.25 s overlap: the finer generation is fully in before the coarser
     // one starts to fade, so a hand-over never dips in opacity (two 0.2 s fades would overlap and breathe)
-    G.params.value.set(this.mode === "stitched" ? 1 : this.mode === "memory" ? 2 : 0, this.night, this.memBlend, 0.12);
+    G.params.value.set(this.mode === "stitched" ? 1 : this.mode === "memory" ? 2 : 0, relight, this.memBlend, 0.12);
     // haze: measured from the car (so orbiting does not change it), from the camera in free view, and from
     // the map centre in the map view
     const free = this.ctl.mode === "free";
@@ -828,7 +830,7 @@ class App {
     G.lights.value.set(1, this.brakeGlow, st.z, 0);
     const road = this.roadColour();
     const nightRoad = new THREE.Color(road.r * 0.17, road.g * 0.19, road.b * 0.27);
-    road.lerp(nightRoad, this.night);
+    road.lerp(nightRoad, relight);
     // the apron is "unpaved haze": road colour already part-way into the haze, hazing out sooner than splats
     road.lerp(this.fogColor, this.sky.isNightScene ? 0.7 : 0.3);
     this.apron.update(hx, hy, st.z, road, this.fogColor, mapFog ? h0 : h0 * 0.6, mapFog ? h1 : h1 - 10, mapFog ? focus.radius : h1 + 40);
@@ -872,13 +874,13 @@ class App {
     }
     this.atlas?.update(this.renderer, focus.x, focus.y, cam.position, this.groundOn && this.memBlend < 0.5 && !D?.hidesAtlas, now);
     // Spark regenerates on camera motion by itself; time, shading or fades need an explicit nudge
-    if (this.tiles && (this.T !== this.lastT || this.dirtyParams || this.night % 1 !== 0 || this.memBlend % 1 !== 0 || this.tiles.stats.loaded > 0)) this.tiles.touch();
+    if (this.tiles && (this.T !== this.lastT || this.dirtyParams || relight % 1 !== 0 || this.memBlend % 1 !== 0 || this.tiles.stats.loaded > 0)) this.tiles.touch();
     this.lastT = this.T;
     this.dirtyParams = false;
 
     // meshes: light and fog
-    this.hemi.intensity = 0.12 * this.night;
-    this.scene.environmentIntensity = 1 - 0.85 * this.night;
+    this.hemi.intensity = 0.12 * relight;
+    this.scene.environmentIntensity = 1 - 0.85 * relight;
     if (this.path) {
       this.path.update(st.s, st.speed, true, dt, this.fogColor, [60, 250]);
       const inMap = this.ctl.mode === "map";

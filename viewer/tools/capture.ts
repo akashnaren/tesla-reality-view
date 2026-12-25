@@ -30,6 +30,8 @@ const WT = process.env.RS_WORKTREES ?? path.join(process.env.TMPDIR ?? "/tmp", "
 const MIN_FREE = Number(process.env.RS_CAPTURE_MIN_FREE_GB ?? 6) * 1e9;
 const FMT = (process.env.RS_CAPTURE_FMT ?? "png") as "png" | "jpeg" | "webp";
 const CHROME = process.env.RS_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+/** Chrome's ANGLE backend: "metal" on a Mac, "swiftshader" (software, slow) on a machine without a GPU */
+const ANGLE = process.env.RS_ANGLE ?? "metal";
 
 type Shot = {
   id: string;
@@ -195,7 +197,8 @@ async function launchChrome(): Promise<{ proc: ChildProcess; cdp: CDP }> {
     `--remote-debugging-port=${port}`,
     "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${profile}`,
-    "--use-angle=metal",
+    `--use-angle=${ANGLE}`,
+    ...(ANGLE === "swiftshader" ? ["--enable-unsafe-swiftshader"] : []),
     "--enable-gpu",
     "--ignore-gpu-blocklist",
     "--enable-webgl",
