@@ -18,7 +18,8 @@ export type MapTile = {
   t_min: number;
   t_max: number;
 };
-export type MapJson = { t_end?: number; tiles: MapTile[]; sky?: string | null; environment?: string | null };
+/** sky_luma: luminance (0..1) of the sky in the footage, written for scenes without a panorama */
+export type MapJson = { t_end?: number; tiles: MapTile[]; sky?: string | null; environment?: string | null; sky_luma?: number | null };
 /** optional compact cache written by tools/build-tile-cache.ts */
 export type RsbIndex = { v: number; tiles: Record<string, { file: string; bytes: number; count?: number }> };
 

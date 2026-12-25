@@ -152,7 +152,9 @@ export class Sky {
   static readonly NIGHT_HORIZON = new THREE.Color(0.038, 0.048, 0.078);
   static readonly NIGHT_ZENITH = new THREE.Color(0.010, 0.015, 0.032);
   static readonly DAY_ZENITH = new THREE.Color(0.58, 0.64, 0.72);
-  /** true when the loaded sky panorama is a nighttime recording */
+  /** a recorded sky darker than this (display luminance) was filmed at night */
+  static readonly NIGHT_LUMA = 0.28;
+  /** true for a nighttime recording: by its sky panorama, or by map.json's sky_luma when it has none */
   isNightScene = false;
   /** measured panorama: mean luminance of the upper sky, blotchiness (mean colour deviation across each row),
    *  and the weight it is shown with (0 = procedural sky only) */
@@ -206,7 +208,7 @@ export class Sky {
     this.mesh.name = "sky";
   }
 
-  async loadPanorama(url: string | null, envUrl: string | null = null) {
+  async loadPanorama(url: string | null, envUrl: string | null = null, skyLuma?: number | null) {
     this.material.uniforms.useMap.value = 0;
     this.material.uniforms.panoBlend.value = 1;
     this.material.uniforms.envMap.value = 0;
@@ -230,7 +232,13 @@ export class Sky {
         console.warn("environment map failed, using the panorama", e);
       }
     }
-    if (!url) return;
+    if (!url) {
+      if (typeof skyLuma === "number" && skyLuma < Sky.NIGHT_LUMA) {
+        this.useNightDome();
+        console.info(`no sky panorama, recorded sky luminance ${skyLuma.toFixed(2)} -> night dome + dark horizon`);
+      }
+      return;
+    }
     try {
       const tex = await loadMap(url);
       this.material.uniforms.map.value = tex;
@@ -248,10 +256,8 @@ export class Sky {
         const n = px.length / 4;
         this.horizon.setRGB(r / n / 255, g / n / 255, b / n / 255);
         this.panoStats = measure(ctx.getImageData(0, 0, 256, 52).data, 256, 52);
-        if (this.panoStats.lum < 0.28) {
-          this.isNightScene = true;
-          (this.material.uniforms.zenith.value as THREE.Color).copy(Sky.NIGHT_ZENITH);
-          this.horizon.copy(Sky.NIGHT_HORIZON);
+        if (this.panoStats.lum < Sky.NIGHT_LUMA) {
+          this.useNightDome();
           this.material.uniforms.panoBlend.value = 0.22;
           console.info(`sky.jpg: nighttime sky detected (lum ${this.panoStats.lum.toFixed(2)}) -> night dome + dark horizon`);
         } else {
@@ -262,6 +268,12 @@ export class Sky {
     } catch (e) {
       console.warn("sky panorama failed, using procedural sky", e);
     }
+  }
+
+  private useNightDome() {
+    this.isNightScene = true;
+    (this.material.uniforms.zenith.value as THREE.Color).copy(Sky.NIGHT_ZENITH);
+    this.horizon.copy(Sky.NIGHT_HORIZON);
   }
 
   get hasPanorama() {

@@ -222,6 +222,7 @@ def settle(path):
 
 def publish(src, objs, atlas, tier):
     from drive import sig
+    from pipeline.scene.sky_luma import sky_luma
     from transactions import content_signature
 
     # Immutable private release, local cache build, then one atomic host pointer swap.
@@ -241,6 +242,10 @@ def publish(src, objs, atlas, tier):
     settle(out / "objects.json")
     cache(out)
     mp = read(out / "map.json")
+    if not mp.get("sky"):
+        # without a panorama the viewer needs this to tell a night recording from a day one
+        mp["sky_luma"] = sky_luma()
+        write(out / "map.json", mp)
     gr = read(out / "ground/ground.json")
     ix = read(out / "rsb/index.json")
     if not mp["tiles"] or not gr["tiles"] or not ix["ground"] or not ix["objects"]:

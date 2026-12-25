@@ -18,7 +18,7 @@ export type ViewMode = "live" | "stitched" | "memory" | "generative";
 /** Uniforms shared by every tile. */
 export class SplatGlobals {
   readonly T = dyno.dynoFloat(0);
-  /** x mode (0 live, 1 stitched, 2 memory), y night 0..1, z memory blend 0..1, w fade seconds */
+  /** x mode (0 live, 1 stitched, 2 memory), y night look 0..1 (0 on a night recording), z memory blend 0..1, w fade seconds */
   readonly params = dyno.dynoVec4(new THREE.Vector4(0, 0, 0, 0.12));
   /** x haze start, y haze end (metres from the haze centre), z haze strength, w 0..1: haze as fading out (over a
    *  photographed backdrop) instead of into the haze colour */
@@ -75,8 +75,8 @@ export const MAX_MOVER_SHADOWS = 24;
 /** cells of the ground atlas coverage map (0.32 m each: 32 per 10.24 m atlas tile, 164 m across) */
 export const ATLAS_COV_N = 512;
 
-/** GLSL: the night look at a surface point: dark blue grade, low-beam pools, brake glow (shared by the splats and
- *  the ground atlas). car = x, y, cos yaw, sin yaw; L = headlights, brake glow, car height */
+/** GLSL: the night look at a surface point of a daytime recording: dark blue grade, low-beam pools, brake glow
+ *  (shared by the splats and the ground atlas). car = x, y, cos yaw, sin yaw; L = headlights, brake glow, car height */
 export const NIGHT_GLSL = /* glsl */ `
 vec3 rsNight(vec3 rgb, vec3 c, vec4 car, vec4 L, float night) {
   vec2 dd = c.xy - car.xy;
