@@ -160,6 +160,24 @@ def inventory(source, bounds, rig_path):
     print(f"{len(info)} groups; {fps:.4f} Hz; motion windows {windows}", flush=True)
 
 
+def telemetry(path):
+    """Sequence number and matchable telemetry of every picture, without decoding."""
+    with av.open(path) as f:
+        for pkt in f.demux(f.streams.video[0]):
+            sei, picture = parse_packet(bytes(pkt)) if pkt.size else (None, False)
+            if picture and sei and "seq" in sei and "lat" in sei and sei.get("speed", 0) > 1:
+                yield sei["seq"], tuple(sei.get(k) for k in ("lat", "lon", "speed", "heading", "ax"))
+
+
+def counter_lead(front, other):
+    """How many frames a camera's own SEI counter runs ahead of the front camera's. None when it cannot be told."""
+    at = collections.defaultdict(list)
+    for seq, values in front:
+        at[values].append(seq)
+    lead = collections.Counter(seq - s for seq, values in other for s in at.get(values, ()))
+    return lead.most_common(1)[0][0] if lead else None
+
+
 def ingest():
     # Single decoder at a time, one codec thread; no MPS/torch. Reuse the canonical
     # SEI parser and telemetry synchronizer. Decode from the start of each relevant GOP file.
@@ -172,13 +190,17 @@ def ingest():
     dest = data / "drive"
     sizes = {}
     raw = {c: [] for c in CAMS}
+    leads = {}  # Kept for a later clip in which the car stands still and nothing can be matched.
     for group in inv["clips"]:
         if (group["seq"][1] - zero) / fps < a - 0.5 or (
             group["seq"][0] - zero
         ) / fps > b + 0.5:
             continue
         local = {c: [] for c in CAMS}
+        front = list(telemetry(group["paths"]["front"]))
         for c, p in group["paths"].items():
+            found = 0 if c == "front" else counter_lead(front, telemetry(p))
+            leads[c] = lead = leads.get(c, 0) if found is None else found
             out = dest / "frames" / c
             out.mkdir(parents=True, exist_ok=True)
             with av.open(p) as f:
@@ -199,7 +221,7 @@ def ingest():
                         idx += 1
                         if not sei or "seq" not in sei:
                             continue
-                        t = (sei["seq"] - zero) / fps
+                        t = (sei["seq"] - lead - zero) / fps
                         if not a - 0.25 <= t <= b + 0.25:
                             continue
                         path = out / f"{n:06d}.jpg"
