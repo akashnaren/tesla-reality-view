@@ -552,6 +552,8 @@ def run(a):
                     inputs["gross_baseline_sha256"] = hashlib.sha256(
                         (HERE / "rig-baseline.json").read_bytes()
                     ).hexdigest()
+            if k == "photo" and env.get("RS_HOLDOUT"):
+                inputs["holdout"] = env["RS_HOLDOUT"]
             key = digest([k, inputs, params, code])
             prev = rec.get(k, {})
             valid = False
