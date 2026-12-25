@@ -601,7 +601,7 @@ at night, each with and without a sky panorama, with the viewer of `--base` (def
 night toggle off and on. It writes the frames, labelled sheets and `metrics.json` to `out/night-check`, and fails if
 the toggle darkens a night recording, if the one without a panorama gets a bright sky, or if a day frame (or the
 night panorama scene with the toggle off) differs from `--base` by a single code value. It uses
-`tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 22 minutes on 4 cores).
+`tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 35 minutes on 4 cores).
 
 The scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
 the viewer's colour path, not reconstruction, camera noise, glare, or whether a real night sky is recognised.

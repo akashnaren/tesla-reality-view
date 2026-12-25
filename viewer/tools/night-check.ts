@@ -181,20 +181,32 @@ async function render() {
     params: { mode: "live", vehicles: "clean", colour: "natural", ...(v === "scene" ? { bare: "1" } : { ribbon: "0" }), ...(t === "on" ? { night: "1" } : {}) },
     description: "SYNTHETIC scene, night toggle check",
   })))));
-  const spec = path.join(OUT, "shots.json");
-  writeFileSync(spec, JSON.stringify(shots, null, 1));
   const port = 8100 + Math.floor(Math.random() * 800);
   const server = spawn("bun", [path.join(REPO, "deploy/serve.ts"), SCENES, SCENES, String(port)], { stdio: "ignore" });
-  try {
+  const capture = async (list: typeof shots, name: string) => {
+    const spec = path.join(OUT, name);
+    writeFileSync(spec, JSON.stringify(list, null, 1));
     const p = spawn("bun", [path.join(HERE, "capture.ts"), spec, "--out", FRAMES, "--force"], {
       stdio: "inherit",
       env: { ...process.env, RS_STUDIO: `http://127.0.0.1:${port}`, RS_ENCODER: "png" },
     });
     const code = await new Promise((res) => p.on("close", res));
     if (code !== 0) throw new Error(`capture exited ${code}`);
+  };
+  try {
+    await capture(shots, "shots.json");
+    // software rendering now and then runs into the capture tool's time limit: draw those shots once more
+    const late = new Set(await unsettled());
+    if (late.size) await capture(shots.filter((s) => late.has(s.id)), "shots-retry.json");
   } finally {
     server.kill();
   }
+}
+
+/** shots whose frame was grabbed before everything for it was in */
+async function unsettled() {
+  const manifest = JSON.parse(await Bun.file(path.join(FRAMES, "manifest.json")).text()) as { shots: { id: string; unsettled_frames: number }[] };
+  return manifest.shots.filter((s) => s.unsettled_frames).map((s) => s.id);
 }
 
 type Img = { data: Buffer; file: string };
@@ -272,8 +284,7 @@ async function main() {
   for (const l of ["night", "night-nosky"] as const) for (const [k, v] of Object.entries(kept[l].after)) if (v.kept < 0.95 || v.kept > 1.05) failures.push(`${l} recording, ${k}: the toggle changes brightness to ${v.kept} of the recording`);
   if (kept["night-nosky"].after.sky.off > 40) failures.push(`night-nosky recording: sky luminance ${kept["night-nosky"].after.sky.off} with the toggle off`);
   for (const [k, v] of Object.entries(changed)) if (!/^night-nosky |^night .* on$/.test(k) && v.max > 0) failures.push(`${k}: differs from ${BASE} by up to ${v.max}/255`);
-  const manifest = JSON.parse(await Bun.file(path.join(FRAMES, "manifest.json")).text()) as { shots: { id: string; unsettled_frames: number }[] };
-  for (const s of manifest.shots) if (s.unsettled_frames) failures.push(`${s.id}: the frame did not settle`);
+  for (const id of await unsettled()) failures.push(`${id}: the frame did not settle`);
 
   writeFileSync(path.join(OUT, "metrics.json"), JSON.stringify({ synthetic: true, base: BASE, size: [W, H], T, luminance: kept, before_after_difference: changed, failures }, null, 1));
   for (const l of CAPTURES) for (const b of BUILDS) {
