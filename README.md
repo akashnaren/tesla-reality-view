@@ -2,9 +2,9 @@
 
 4-camera 3D Gaussian Splatting from Tesla Dashcam footage, running end to end on Apple Silicon.
 
-This repository is a patched copy of [R44VC0RP/dashsplat](https://github.com/R44VC0RP/dashsplat) by Ryan Vogel, based on commit `56c652f`. Upstream dashsplat rebuilds an orbitable 3D scene from a six-camera HW4 Tesla Model 3 drive. This fork adapts that pipeline to **four** `1280×960` cameras (front, back, left repeater, right repeater; no B-pillar cameras) and runs it on an Apple Silicon Mac with PyTorch MPS and `metalsplat`. It is an ongoing project: the Millbrae night drive below is the first full reconstruction, and later iterations are listed under [Roadmap](#roadmap).
+This repository rebuilds an orbitable 3D scene from a six-camera HW4 Tesla Model Y drive. This fork adapts that pipeline to **four** `1280×960` cameras (front, back, left repeater, right repeater; no B-pillar cameras) and runs it on an Apple Silicon Mac with PyTorch MPS and `metalsplat`. It is an ongoing project: the Millbrae night drive below is the first full reconstruction, and later iterations are listed under [Roadmap](#roadmap).
 
-The ego car in the viewer is a pre-Juniper 2021–2023 Tesla Model Y in Pearl White, night-lit, with four wheel pivots.
+The car in the viewer is a pre-Juniper 2021–2023 Tesla Model Y in Pearl White, night-lit, with four wheel pivots.
 
 ## How it works
 
