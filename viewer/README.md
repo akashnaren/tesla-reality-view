@@ -600,7 +600,7 @@ keep the library under 15 GB on a nearly full disk.
 and one at night, with the viewer of `--base` (default: the merge base with `origin/main`) and the working tree's,
 night toggle off and on. It writes the frames, labelled sheets and `metrics.json` to `out/night-check`, and fails if
 the toggle darkens the night recording or if any other frame differs from `--base` by a single code value. It uses
-`tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 17 minutes on 4 cores).
+`tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 22 minutes on 4 cores).
 
 Both scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
 the viewer's colour path, not reconstruction, camera noise, glare, or whether a real night panorama is recognised.
