@@ -385,6 +385,11 @@ def banding(ctx, step=0.1, half=5.5):
     centre = median(lum[:, np.abs(lat) < 0.9], 1)
     beside = median(lum[:, (np.abs(lat) > 1.4) & (np.abs(lat) < 2.8)], 1)
     trench = centre - beside
+    # The same without lane markings: cells well above the road within 1 m to either side.
+    level = np.stack([median(lum[:, np.abs(lat - x) < 1.0], 1) for x in lat], 1)
+    bare = np.where(lum - level < 0.15, lum, np.nan)
+    asphalt = median(bare[:, np.abs(lat) < 0.9], 1)
+    sides = [asphalt - median(bare[:, (sign * lat > 2.0) & (sign * lat < 3.5)], 1) for sign in (1, -1)]
     # Bands: the across-road median after removing everything slower than about 12 m.
     line = median(lum[:, np.abs(lat) < 2.8], 1)
     ok = np.isfinite(line)
@@ -393,9 +398,12 @@ def banding(ctx, step=0.1, half=5.5):
     seconds = {}
     for a in np.arange(np.floor(t[0]), t[-1]):
         m = (t >= a) & (t < a + 1)
-        seconds[f"{a:.0f}"] = dict(trench_pct=pct(np.nanmean(trench[m]) if np.isfinite(trench[m]).any() else np.nan),
+        mean = lambda v: pct(np.nanmean(v[m]) if np.isfinite(v[m]).any() else np.nan)
+        seconds[f"{a:.0f}"] = dict(lane_left_pct=mean(sides[0]), lane_right_pct=mean(sides[1]),
+                                   trench_pct=pct(np.nanmean(trench[m]) if np.isfinite(trench[m]).any() else np.nan),
                                    band_rms_pct=pct(np.sqrt(np.nanmean(fast[m] ** 2)) if np.isfinite(fast[m]).any() else np.nan))
     return dict(
+        lane_left_abs_pct=pct(np.nanmean(np.abs(sides[0]))), lane_right_abs_pct=pct(np.nanmean(np.abs(sides[1]))),
         trench_mean_pct=pct(np.nanmean(trench)), trench_abs_pct=pct(np.nanmean(np.abs(trench))),
         band_rms_pct=pct(np.sqrt(np.nanmean(fast**2))), covered=float(np.isfinite(lum).mean()), by_second=seconds,
     )

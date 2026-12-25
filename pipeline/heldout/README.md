@@ -32,7 +32,7 @@ Regions, each per camera, per block and overall (`summary.json`, `frames.json`):
 | `coverage`, `clipped` | share drawn at all, share of the photograph that is saturated |
 | `paint` | displacement of markings on 2.56 m road patches. A lone straight line only shows movement across itself |
 | `seams` | brightness step where the source photograph changes, next to the same step inside one photograph |
-| `banding` | along-road bands, and the trench: the car's own strip against the road beside it, per second |
+| `banding` | along-road bands, and the trench: the car's own strip against the road beside it, per second. `trench_pct` includes lane markings in the road beside; `lane_left_pct` and `lane_right_pct` leave them out |
 | `height` | drawn mesh against each moment's fitted road plane, and against the ground splats |
 
 Reports hold numbers and frame times only. `--panels` writes images of the footage: keep those private.
