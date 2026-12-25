@@ -1,6 +1,7 @@
 """Independent RootSIFT cross-lens/time links; never gate validation by the close reprojection."""
 
 from .motion import *
+from ..common.epipolar import epipolar_inliers
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
@@ -131,11 +132,8 @@ def run():
             b = nn[a, 0]
             if len(a) < 9:
                 continue
-            _, ok = cv.findFundamentalMat(
-                P[i][a], P[j][b], cv.USAC_MAGSAC, 3, 0.996, 650
-            )
-            if ok is not None and ok.sum() >= 9:
-                ok = ok.ravel().astype(bool)
+            ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650)
+            if ok is not None:
                 m[str(i)] = np.stack((a[ok], b[ok]), -1).astype("uint16")
         np.savez(dest, **m)
 

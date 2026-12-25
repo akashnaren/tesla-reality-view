@@ -12,6 +12,7 @@ DATA = RS / "data/drive"
 W = RS / "work/calib"
 OUT = RS / "calib"
 from pipeline.common.cams import CAMS, NC
+from pipeline.common.epipolar import epipolar_inliers
 
 
 # World-valid polygons in the 600x389 temporal median contact sheets. At the back
@@ -248,11 +249,8 @@ def match(fr, split=False):
             if len(ids) < 9:
                 continue
             # Local epipolar test on raw coordinates is intentionally permissive for fisheye; true geometry is tested after unprojection.
-            _, mask = cv.findFundamentalMat(
-                F[i][0][ids], F[j][0][v], cv.USAC_MAGSAC, 3.5, 0.997, 600
-            )
-            if mask is not None and mask.sum() >= 9:
-                good = mask.ravel().astype(bool)
+            good = epipolar_inliers(F[i][0][ids], F[j][0][v], 3.5, 0.997, 600)
+            if good is not None:
                 dic[str(i)] = np.column_stack((ids[good], v[good])).astype(np.int32)
         np.savez(fp, **dic)
 
