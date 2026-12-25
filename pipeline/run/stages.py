@@ -381,8 +381,10 @@ def reconstruct(stage):
         tracking()
         bake_movers()
     elif stage == "publish":
+        # The atlas and the movers are placed with the smoothed trajectory. The live tiles use the causal one,
+        # which can be metres away from it on a curve.
         publish(
-            Path("scene/road-live-v2"),
+            Path("scene/road-stitched-v2"),
             Path("work/run"),
             Path("work/run/atlas"),
             "preview",
