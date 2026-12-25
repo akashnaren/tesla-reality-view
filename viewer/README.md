@@ -45,8 +45,8 @@ Keys: space play/pause, ←/→ 5 s (shift 30 s), ↑/↓ speed, 1 follow, 2 map
   Tesla-blue path ribbon from under the nose fading out ahead (about 14-75 m depending on speed), upright
   chevrons before turns, sky panorama from `map.json` or a procedural dawn-overcast sky, fog matched to the
   horizon. Night (moon button) grades splats dark blue, lights the road with two soft low beams and a red brake
-  glow, and turns on head and tail lamps. On a scene recorded at night (a dark `sky.jpg`) it only turns the lamps
-  up: the recording's colours are dark already. `bun run check:night` compares both cases with `main` (see
+  glow, and turns on head and tail lamps. On a scene recorded at night (a dark `sky.jpg`, or without one a
+  dark `sky_luma` in `map.json`) it only turns the lamps up: the recording's colours are dark already. `bun run check:night` compares both cases with `main` (see
   "Night toggle check").
 - **Cameras**: follow camera (see "Chase pose" below: 16.2 m from the car centre, 16.9° up, pitched down 11.6°,
   50° vertical field of view, car centred, horizon 28 % from the top). Drag orbits, wheel or
@@ -596,14 +596,21 @@ keep the library under 15 GB on a nearly full disk.
 
 ## Night toggle check
 
-`bun run check:night [--base <git ref>] [--out <dir>]` renders fixed chase poses of two scenes, one recorded by day
-and one at night, with the viewer of `--base` (default: the merge base with `origin/main`) and the working tree's,
+`bun run check:night [--base <git ref>] [--out <dir>]` renders fixed chase poses of four scenes, recorded by day and
+at night, each with and without a sky panorama, with the viewer of `--base` (default: the merge base with `origin/main`) and the working tree's,
 night toggle off and on. It writes the frames, labelled sheets and `metrics.json` to `out/night-check`, and fails if
-the toggle darkens the night recording or if any other frame differs from `--base` by a single code value. It uses
+the toggle darkens a night recording, if the one without a panorama gets a bright sky, or if a day frame (or the
+night panorama scene with the toggle off) differs from `--base` by a single code value. It uses
 `tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 22 minutes on 4 cores).
 
-Both scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
-the viewer's colour path, not reconstruction, camera noise, glare, or whether a real night panorama is recognised.
+The scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
+the viewer's colour path, not reconstruction, camera noise, glare, or whether a real night sky is recognised.
+
+**Scenes without a panorama.** The preview tier publishes no `sky.jpg`, so `pipeline/scene/sky_luma.py` stores the
+median luminance of the sky-masked footage as `sky_luma` in `map.json`; below 0.28, the panorama threshold, the
+viewer shows the night dome. Without either field a scene is treated as recorded by day. For one published earlier,
+republish it or add the number to its `map.json`. The splat colours are not used to guess: exposure matching lifts a
+headlit road close to an overcast day's.
 
 ## Files
 

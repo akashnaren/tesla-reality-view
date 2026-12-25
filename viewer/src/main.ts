@@ -484,7 +484,7 @@ class App {
     this.scene.add(this.path.ribbon, this.path.chevrons, this.path.route);
     this.hud.setDrive(drive, turns, speedLimits(drive));
     const at = (p?: string | null) => (p ? new URL(p, new URL(base, location.href)).href : null);
-    await this.sky.loadPanorama(at(map?.sky), at(map?.environment));
+    await this.sky.loadPanorama(at(map?.sky), at(map?.environment), map?.sky_luma);
     this.envKey = "";
     // white balance for the Natural grade: from the tile cache, from an earlier visit, or estimated live
     this.sceneKey = `${base}:${map?.tiles?.reduce((a, t) => a + t.count, 0) ?? 0}`;

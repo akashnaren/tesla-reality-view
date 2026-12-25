@@ -1,18 +1,19 @@
 #!/usr/bin/env bun
-// Before/after check of the night toggle on a scene recorded at night and on one recorded by day.
+// Before/after check of the night toggle on scenes recorded at night and by day, with and without a sky panorama.
 //
 //   bun tools/night-check.ts [--base <git ref>] [--out <dir>]
 //
 // Renders the same fixed chase poses with the viewer of --base (default: the merge base with origin/main) and with
 // the working tree's, night toggle off and on, through tools/capture.ts, and writes the frames, labelled sheets and
 // metrics.json to --out (default viewer/out/night-check). Exits 1 when the working tree
-//   - darkens the night recording again when the toggle is on, or
-//   - changes any day frame, or the night recording with the toggle off, against --base.
+//   - darkens a night recording again when the toggle is on,
+//   - shows a night recording without a panorama (map.json's sky_luma only) under a bright sky, or
+//   - changes any day frame, or the night recording with a panorama and the toggle off, against --base.
 //
-// Both scenes are SYNTHETIC: one straight street, written here from fixed formulas, with the same geometry in both.
+// All scenes are SYNTHETIC: one straight street, written here from fixed formulas, with the same geometry in each.
 // "Recorded at night" means its colours and its sky panorama are dark before the viewer sees them. They exercise the
 // splat, ground atlas, sky, haze and apron paths; they say nothing about reconstruction quality, camera noise, glare
-// or whether a real night panorama passes the viewer's night test (render/sky.ts).
+// or whether a real night sky passes the viewer's night test (render/sky.ts).
 //
 // Without a GPU: RS_ANGLE=swiftshader. RS_CHROME is the browser (see tools/capture.ts).
 
@@ -39,7 +40,10 @@ const W = 960, H = 540, T = 6;
 
 type RGB = [number, number, number];
 type Light = "day" | "night";
-const LIGHTS: Light[] = ["day", "night"];
+/** "-nosky": no panorama, as the preview pipeline publishes; only the measured sky luminance */
+type Capture = Light | `${Light}-nosky`;
+const CAPTURES: Capture[] = ["day", "night", "day-nosky", "night-nosky"];
+const lightOf = (c: Capture): Light => (c.startsWith("night") ? "night" : "day");
 
 // ---------------------------------------------------------------- the synthetic street (x along the road, metres)
 
@@ -114,8 +118,9 @@ function streetTiles(light: Light) {
   return { ground, objects };
 }
 
-async function writeScene(light: Light) {
-  const dir = path.join(SCENES, `synthetic-${light}`);
+async function writeScene(capture: Capture) {
+  const light = lightOf(capture);
+  const dir = path.join(SCENES, `synthetic-${capture}`);
   for (const d of ["tiles", "ground/tiles", "rsb"]) mkdirSync(path.join(dir, d), { recursive: true });
   const json = (f: string, v: unknown) => writeFileSync(path.join(dir, f), JSON.stringify(v));
   const t = Array.from({ length: 121 }, (_, i) => i / 10);
@@ -124,7 +129,7 @@ async function writeScene(light: Light) {
     writeFileSync(path.join(dir, `tiles/${layer}.ply`), tile.ply());
     return { id: layer, kind: "static", layer, file: `tiles/${layer}.ply`, count: tile.count, bbox: [...tile.lo, ...tile.hi], t_min: 0, t_max: 12 };
   });
-  json("map.json", { t_end: 12, tiles, sky: "sky.png" });
+  json("map.json", { t_end: 12, tiles, ...(capture === light ? { sky: "sky.png" } : { sky: null, sky_luma: light === "day" ? 0.7 : 0.07 }) });
   // a fixed white balance, so nothing depends on what the viewer estimates while tiles load
   json("rsb/index.json", { v: 1, tiles: {}, objects: false, generated: false, photo: false, ground: true, grade: { gains: [1, 1, 1], road: recorded([0.42, 0.42, 0.42], 40, 0, 0, light), samples: 1 } });
 
@@ -144,6 +149,7 @@ async function writeScene(light: Light) {
   }
   json("ground/ground.json", { format: "reality-ground", version: 1, tiles: atlas });
 
+  if (capture !== light) return;
   const sw = 512, sh = 256, sky = Buffer.alloc(sw * sh * 3);
   for (let y = 0; y < sh; y++) {
     const up = Math.max(0, 1 - y / (sh / 2));
@@ -159,12 +165,14 @@ type Build = "before" | "after";
 type View = "scene" | "car";
 type Toggle = "off" | "on";
 const BUILDS: Build[] = ["before", "after"], VIEWS: View[] = ["scene", "car"], TOGGLES: Toggle[] = ["off", "on"];
-const shotId = (l: Light, v: View, t: Toggle, b: Build) => `${l}-${v}-toggle-${t}-${b}`;
+/** the car view repeats the same paths with the car in frame; the panorama scenes cover it */
+const viewsOf = (c: Capture) => (c === lightOf(c) ? VIEWS : VIEWS.slice(0, 1));
+const shotId = (l: Capture, v: View, t: Toggle, b: Build) => `${l}-${v}-toggle-${t}-${b}`;
 
 async function render() {
   // one step a second: software rendering takes about 10 s a step, and three steps bring the eased toggle in fully
   const FPS = 1;
-  const shots = LIGHTS.flatMap((l) => VIEWS.flatMap((v) => TOGGLES.flatMap((t) => BUILDS.map((b) => ({
+  const shots = CAPTURES.flatMap((l) => viewsOf(l).flatMap((v) => TOGGLES.flatMap((t) => BUILDS.map((b) => ({
     id: shotId(l, v, t, b),
     build: b === "before" ? BASE : "head",
     scene: `synthetic-${l}`,
@@ -227,11 +235,11 @@ function difference(a: Img, b: Img) {
   return { max, mean: +(sum / a.data.length).toFixed(4) };
 }
 
-async function sheet(light: Light, view: View) {
+async function sheet(light: Capture, view: View) {
   const cells = await Promise.all(TOGGLES.flatMap((t, row) => BUILDS.map(async (b, col) => ({ input: (await frame(shotId(light, view, t, b))).file, left: col * W, top: 60 + row * (H + 44), t, b }))));
   const h = 60 + 2 * (H + 44);
   const text = cells.map((c) => `<text x="${c.left + 16}" y="${c.top + H + 31}">night toggle ${c.t.toUpperCase()}, ${c.b} (${c.b === "before" ? BASE : "this change"})</text>`).join("");
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${2 * W}" height="${h}" font-family="sans-serif" font-size="24" fill="#fff"><text x="16" y="40" font-weight="bold">SYNTHETIC scene, ${light === "night" ? "recorded at night" : "recorded by day"} (not real footage)</text>${text}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${2 * W}" height="${h}" font-family="sans-serif" font-size="24" fill="#fff"><text x="16" y="40" font-weight="bold">SYNTHETIC scene, ${lightOf(light) === "night" ? "recorded at night" : "recorded by day"}${light.endsWith("-nosky") ? ", no sky panorama" : ""} (not real footage)</text>${text}</svg>`;
   await sharp({ create: { width: 2 * W, height: h, channels: 3, background: "#1c1c1c" } })
     .composite([...cells.map(({ input, left, top }) => ({ input, left, top })), { input: Buffer.from(svg), left: 0, top: 0 }])
     .png()
@@ -241,13 +249,13 @@ async function sheet(light: Light, view: View) {
 async function main() {
   rmSync(OUT, { recursive: true, force: true });
   mkdirSync(FRAMES, { recursive: true });
-  for (const l of LIGHTS) await writeScene(l);
+  for (const l of CAPTURES) await writeScene(l);
   await render();
 
-  const kept = {} as Record<Light, Record<Build, Record<string, { off: number; on: number; kept: number }>>>;
+  const kept = {} as Record<Capture, Record<Build, Record<string, { off: number; on: number; kept: number }>>>;
   const changed: Record<string, { max: number; mean: number }> = {};
-  for (const l of LIGHTS) {
-    kept[l] = {} as (typeof kept)[Light];
+  for (const l of CAPTURES) {
+    kept[l] = {} as (typeof kept)[Capture];
     for (const b of BUILDS) {
       const [off, on] = await Promise.all(TOGGLES.map((t) => frame(shotId(l, "scene", t, b))));
       kept[l][b] = Object.fromEntries(Object.entries(REGIONS).map(([k, r]) => {
@@ -255,19 +263,20 @@ async function main() {
         return [k, { off: +x.toFixed(1), on: +y.toFixed(1), kept: +(y / x).toFixed(3) }];
       }));
     }
-    for (const v of VIEWS) {
+    for (const v of viewsOf(l)) {
       for (const t of TOGGLES) changed[`${l} ${v} toggle ${t}`] = difference(...(await Promise.all(BUILDS.map((b) => frame(shotId(l, v, t, b)))) as [Img, Img]));
       await sheet(l, v);
     }
   }
   const failures: string[] = [];
-  for (const [k, v] of Object.entries(kept.night.after)) if (v.kept < 0.95 || v.kept > 1.05) failures.push(`night recording, ${k}: the toggle changes brightness to ${v.kept} of the recording`);
-  for (const [k, v] of Object.entries(changed)) if (!/^night .* on$/.test(k) && v.max > 0) failures.push(`${k}: differs from ${BASE} by up to ${v.max}/255`);
+  for (const l of ["night", "night-nosky"] as const) for (const [k, v] of Object.entries(kept[l].after)) if (v.kept < 0.95 || v.kept > 1.05) failures.push(`${l} recording, ${k}: the toggle changes brightness to ${v.kept} of the recording`);
+  if (kept["night-nosky"].after.sky.off > 40) failures.push(`night-nosky recording: sky luminance ${kept["night-nosky"].after.sky.off} with the toggle off`);
+  for (const [k, v] of Object.entries(changed)) if (!/^night-nosky |^night .* on$/.test(k) && v.max > 0) failures.push(`${k}: differs from ${BASE} by up to ${v.max}/255`);
   const manifest = JSON.parse(await Bun.file(path.join(FRAMES, "manifest.json")).text()) as { shots: { id: string; unsettled_frames: number }[] };
   for (const s of manifest.shots) if (s.unsettled_frames) failures.push(`${s.id}: the frame did not settle`);
 
   writeFileSync(path.join(OUT, "metrics.json"), JSON.stringify({ synthetic: true, base: BASE, size: [W, H], T, luminance: kept, before_after_difference: changed, failures }, null, 1));
-  for (const l of LIGHTS) for (const b of BUILDS) {
+  for (const l of CAPTURES) for (const b of BUILDS) {
     console.log(`\n${l} recording, ${b}: mean luminance toggle off -> on (share kept)`);
     for (const [k, v] of Object.entries(kept[l][b])) console.log(`  ${k.padEnd(20)} ${v.off} -> ${v.on} (${v.kept})`);
   }
