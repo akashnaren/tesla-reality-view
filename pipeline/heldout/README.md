@@ -5,7 +5,7 @@ where it is wrong and what kind of error it is.
 
 ```bash
 export RS_HOLDOUT=2.5:0.5:2.25          # every 2.5 s, 0.5 s long, first block at 2.25 s
-python pipeline/run/drive.py run CLIPS --name X --quality preview --rig stored
+PYTHONPATH=$PWD python pipeline/run/drive.py run CLIPS --name X --quality preview --rig stored
 cd work/drives/X/<key>
 python -m pipeline.heldout.evaluate --out /private/report
 python -m pipeline.heldout.selftest     # no footage: checks the scores against injected errors
