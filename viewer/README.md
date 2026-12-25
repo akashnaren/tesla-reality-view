@@ -599,8 +599,9 @@ keep the library under 15 GB on a nearly full disk.
 `bun run check:night [--base <git ref>] [--out <dir>]` renders fixed chase poses of four scenes, recorded by day and
 at night, each with and without a sky panorama, with the viewer of `--base` (default: the merge base with `origin/main`) and the working tree's,
 night toggle off and on. It writes the frames, labelled sheets and `metrics.json` to `out/night-check`, and fails if
-the toggle darkens a night recording, if the one without a panorama gets a bright sky, or if a day frame (or the
-night panorama scene with the toggle off) differs from `--base` by a single code value. It uses
+the toggle darkens a night recording, if the one without a panorama gets a bright sky, if the car loses its night
+fill, or if a day frame (or the night panorama scene with the toggle off, the car aside) differs from `--base` by a
+single code value. It uses
 `tools/capture.ts` (ffmpeg, `RS_CHROME`); without a GPU set `RS_ANGLE=swiftshader` (about 35 minutes on 4 cores).
 
 The scenes are **synthetic** (`tools/night-check.ts` writes them): a straight street with ideal colours. They test
