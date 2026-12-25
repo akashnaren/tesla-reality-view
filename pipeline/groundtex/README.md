@@ -28,7 +28,12 @@ This is POSIX shell syntax. The optional `prepare` driver starts the whole-drive
 
 ### Night flat field (opt-in)
 
-`GT_FLATFIELD=1` fits one gain field per camera, in image coordinates, before the first interval is stitched. It removes what stays fixed to the lens or the car: headlamp and tail-lamp falloff, vignetting, and the exposure and white-balance offset between the four cameras. The fit ([flatfield.py](flatfield.py)) only compares different looks at the same road cell, so paint and street lighting cancel out; a lane line that stays at a constant offset from the car is not mistaken for lamp pattern. The front camera's mean exposure and colour are the reference. It needs road masks on the scheduled frames and writes `flatfield.npz` and `flatfield.json` into `GT_WORK`, which must be fresh. Without the variable the output is unchanged.
+`GT_FLATFIELD=1` evens out the light in the photographs before the first interval is stitched. The fit ([flatfield.py](flatfield.py)) only compares different looks at the same road cell, so paint cancels out, and solves two things together:
+
+- One gain field per camera, in image coordinates: headlamp and tail-lamp falloff, vignetting, and the exposure and white-balance offset between the four cameras. Its rows are denser at the bottom, where the light drops steeply next to the bumper.
+- Five smooth brightness terms per photograph, held near zero. The lamp pattern is weaker under street lighting, so a fixed field alone darkens the lane there.
+
+Source selection then prefers a lit look at a cell over an amplified dark one. The front camera's mean exposure and colour are the reference. It needs road masks on the scheduled frames and writes `flatfield.npz` and `flatfield.json` into `GT_WORK`, which must be fresh. Without the variable the output is unchanged.
 
 ```sh
 GT_FLATFIELD=1 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
@@ -36,7 +41,7 @@ GT_FLATFIELD=1 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name 
 
 The viewer already adds its own headlamp pools in night mode, so the atlas does not need the recorded ones.
 
-Limits: what the overlaps cannot see is left alone. On a straight road a cell is always seen at the same lateral offset, so sideways lamp falloff largely stays. Gains are bounded to e^±1, and lifting dim areas also lifts their noise. It does not fix geometry: misregistered overlaps still smear.
+Limits: what the overlaps cannot see is left alone. On a straight road a cell is always seen at the same lateral offset, so sideways lamp falloff is weakly determined: on real night footage the driven lane can come out darker against its sides than before. Gains are bounded to e^±1, and lifting dim areas also lifts their noise. It does not fix geometry: misregistered overlaps still smear.
 
 Regression check, synthetic road only, no footage or GPU:
 

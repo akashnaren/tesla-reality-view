@@ -294,7 +294,21 @@ def flatfields():
     if not (FLAT and path.exists()):
         return None
     with np.load(path) as f:
-        return dict(zip(f["names"].tolist(), f["fields"]))
+        names = f["names"].tolist()
+        photos = zip(f["cams"], f["frames"], f["levels"])
+        return dict(zip(names, f["fields"])), {(names[c], int(n)): v for c, n, v in photos}
+
+
+def flatgain(c, n, uv):
+    """Log gain of the fitted light correction at image positions in [0, 1]^2, or None when it is off."""
+    flat = flatfields()
+    if flat is None:
+        return None
+    fields, levels = flat
+    log = flatfield.evaluate(fields[c], uv)
+    if (c, n) in levels:
+        log = log + (flatfield.terms(uv) @ levels[c, n])[:, None]
+    return log
 
 
 @lru_cache(24)
@@ -304,9 +318,9 @@ def gainmap(c, n):
     x, y = np.meshgrid((np.arange(65) + 0.5) / 65, (np.arange(49) + 0.5) / 49)
     uv = np.stack([x, y], -1).reshape(-1, 2)
     log = np.clip(g + basis(uv) @ v, -0.65, 0.65)
-    fields = flatfields()
-    if fields is not None:
-        log = log + flatfield.evaluate(fields[c], uv)
+    flat = flatgain(c, n, uv)
+    if flat is not None:
+        log = log + flat
     return np.exp(log).reshape(49, 65, 3)[:, :, ::-1].astype("f")
 
 
@@ -380,6 +394,10 @@ def coarse(r):
         * (0.88 + 0.12 * sem)
         * np.clip(0.93 + 0.025 * sharp, 0.93, 1.12)
     )
+    # Unlit pixels, such as the strip behind the bumper's shadow, only hold amplified noise: prefer a lit look.
+    dark = flatgain(c, n, (uv.reshape(-1, 2) / [cam.width, cam.height]).clip(0, 1)) if FLAT else None
+    if dark is not None:
+        q = q * np.exp(-np.maximum(dark.mean(1), 0)).reshape(q.shape)
     q = np.where(valid, q, 0).astype("f")
     return box, bgr, q, sem
 
@@ -424,10 +442,11 @@ def fit_flatfields(workers):
     if not found:
         raise ValueError("flat field needs road masks on the scheduled frames")
     cell, uv, value = (np.concatenate([s[k] for _, s in found]) for k in range(3))
-    cam = np.concatenate([np.full(len(s[0]), CAMS.index(r["cam"])) for r, s in found])
-    fields, stats = flatfield.solve(cell, cam, uv, value, len(CAMS))
+    photo = np.concatenate([np.full(len(s[0]), k) for k, (_, s) in enumerate(found)])
+    cams = [CAMS.index(r["cam"]) for r, _ in found]
+    fields, levels, stats = flatfield.solve(cell, photo, cams, uv, value, len(CAMS))
     tmp = W / "flatfield.tmp.npz"
-    np.savez(tmp, names=np.array(CAMS), fields=fields)
+    np.savez(tmp, names=np.array(CAMS), fields=fields, cams=cams, frames=[r["n"] for r, _ in found], levels=levels)
     tmp.replace(W / "flatfield.npz")
     dump(W / "flatfield.json", stats)
     flatfields.cache_clear()
