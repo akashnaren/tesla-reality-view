@@ -51,6 +51,8 @@ class Atlas:
     def texture(self, key):
         tile = self.tiles[key]
         im = cv.imread(str(self.folder / tile["texture"]), cv.IMREAD_UNCHANGED)
+        if im.shape[2] == 3:  # a fully opaque tile is stored without alpha
+            im = cv.cvtColor(im, cv.COLOR_BGR2BGRA)
         g = tile["gutter"]
         im = im[g : g + tile["pixels"], g : g + tile["pixels"]].astype("f")
         im[:, :, :3] *= im[:, :, 3:] / 255
