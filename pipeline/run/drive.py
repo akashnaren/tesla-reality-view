@@ -187,7 +187,7 @@ DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6
 def calibrate_inputs():
     """An installed rig is only the fallback here, so it may be missing."""
     found = {n: sig(HOME / "calib" / n) for n in ("rig.json", "masks") if (HOME / "calib" / n).exists()}
-    return dict(rig_mode="calibrate", rig_ba=sig(HOME / "work/calib/build/rig_ba"), fallback=found)
+    return dict(rig_ba=sig(HOME / "work/calib/build/rig_ba"), fallback=found)
 
 
 def sources(stage, legacy=None):
@@ -551,12 +551,13 @@ def run(a):
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
             if k in ("inventory", "calibration") and a.rig != "calibrate":
                 inputs["installed_rig"] = sig(HOME / "calib/rig.json")
-            if k == "calibration" and a.rig == "calibrate":
-                inputs.update(calibrate_inputs())
-            elif k == "calibration":
-                inputs["installed_masks"] = sig(HOME / "calib/masks")
+            if k == "calibration":
+                if a.rig != "calibrate":
+                    inputs["installed_masks"] = sig(HOME / "calib/masks")
                 inputs["rig_mode"] = a.rig
-                if a.rig != "stored":
+                if a.rig == "calibrate":
+                    inputs.update(calibrate_inputs())
+                elif a.rig != "stored":
                     inputs["rig_ba"] = sig(HOME / "work/calib/build/rig_ba")
                     inputs["gross_baseline_sha256"] = hashlib.sha256(
                         (HERE / "rig-baseline.json").read_bytes()
