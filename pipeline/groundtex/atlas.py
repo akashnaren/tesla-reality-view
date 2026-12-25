@@ -299,6 +299,49 @@ def flatfields():
         return dict(zip(names, f["fields"])), {(names[c], int(n)): v for c, n, v in photos}
 
 
+@lru_cache(1)
+def driven_line():
+    """Tree over the driven line, its points, metres along it and its unit direction."""
+    tr = inputs()[0]
+    xy = tr.T_world_ego(np.arange(tr.t[0], tr.t[-1], 0.02))[:, :2, 3]
+    keep = [0]
+    for k, p in enumerate(xy):
+        if np.linalg.norm(p - xy[keep[-1]]) > 0.1:
+            keep.append(k)
+    xy = xy[keep]
+    if len(xy) < 2:
+        return None
+    ahead = np.gradient(xy, axis=0)
+    ahead /= np.linalg.norm(ahead, axis=1, keepdims=True)
+    return cKDTree(xy), xy, np.r_[0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))], ahead
+
+
+def road_position(xy):
+    """Metres along the driven line and metres to its left."""
+    tree, line, metres, ahead = driven_line()
+    k = tree.query(xy)[1]
+    away = xy - line[k]
+    return metres[k] + (away * ahead[k]).sum(-1), ahead[k, 0] * away[..., 1] - ahead[k, 1] * away[..., 0]
+
+
+@lru_cache(1)
+def roadgain_grid():
+    path = W / "flatfield.npz"
+    if not (FLAT and path.exists()):
+        return None
+    with np.load(path) as f:
+        return f["road"]
+
+
+def roadgain(origin, size, cell):
+    """Gain of the contrast limit over an export tile. It is smooth, so sample it coarsely."""
+    n = 33
+    at = (np.arange(n) + 0.5) * size / n
+    xx, yy = np.meshgrid(origin[0] + at * cell, origin[1] + at * cell)
+    log = flatfield.on_road(roadgain_grid(), *road_position(np.stack((xx, yy), -1)))
+    return cv.resize(np.exp(log).astype("f"), (size, size), interpolation=cv.INTER_LINEAR)
+
+
 def flatgain(c, n, uv):
     """Log gain of the fitted light correction at image positions in [0, 1]^2, or None when it is off."""
     flat = flatfields()
@@ -445,11 +488,21 @@ def fit_flatfields(workers):
     photo = np.concatenate([np.full(len(s[0]), k) for k, (_, s) in enumerate(found)])
     cams = [CAMS.index(r["cam"]) for r, _ in found]
     fields, levels, stats = flatfield.solve(cell, photo, cams, uv, value, len(CAMS))
+    raw, even = value.mean(1), value.mean(1) + (flatfield.terms(uv) * levels[photo]).sum(1)
+    for c in range(len(CAMS)):
+        mine = np.array(cams)[photo] == c
+        even[mine] += flatfield.evaluate(fields[c], uv[mine]).mean(1)
+    road = np.zeros((2, round(2 * flatfield.HALF / flatfield.ACROSS) + 1))
+    if driven_line():
+        iy = cell.astype("i4").astype("i8")
+        xy = (np.stack(((cell - iy) >> 32, iy), 1) + 0.5) * FLAT_PITCH
+        road = flatfield.restrain(photo, *road_position(xy), raw, even, driven_line()[2][-1])
     tmp = W / "flatfield.tmp.npz"
-    np.savez(tmp, names=np.array(CAMS), fields=fields, cams=cams, frames=[r["n"] for r, _ in found], levels=levels)
+    np.savez(tmp, names=np.array(CAMS), fields=fields, cams=cams, frames=[r["n"] for r, _ in found], levels=levels, road=road)
     tmp.replace(W / "flatfield.npz")
     dump(W / "flatfield.json", stats)
     flatfields.cache_clear()
+    roadgain_grid.cache_clear()
     gainmap.cache_clear()
     print("flatfield", json.dumps(stats), flush=True)
 
@@ -679,6 +732,8 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         if guard is not None:
             accepted = guard(r, uv, ys - y, xs - x, k)
             out[ys[~accepted], xs[~accepted]] = 0
+    if roadgain_grid() is not None:
+        out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
     if grade is not None:
         grade(out, k, origin, cell)
     import io

@@ -8,9 +8,13 @@ at unit gain by the ridge and smoothness terms.
 
 The lamps' share of the light is not constant, though: under street lighting the same lamp pattern shows less.
 So every photograph also gets its own few smooth brightness terms, held near zero by a ridge.
+
+Overlaps cannot see one thing at all: a smooth pattern fixed in the world. On a straight, lamp falloff to the side
+looks exactly like asphalt that is darker in one lane. `restrain` settles that by not adding contrast across the road.
 """
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.sparse import csr_matrix, diags, hstack
 from scipy.sparse.linalg import LinearOperator, cg
 
@@ -22,6 +26,8 @@ NODES = NU * NV
 MIN_PAIRED = 500
 CLIP = 1.0
 TERMS = 5
+ALONG, ACROSS, HALF = 4.0, 0.4, 6.0  # metres: road grid of `restrain` and its reach to either side
+LANE = 0.9
 
 
 def weights(uv01):
@@ -173,3 +179,50 @@ def solve(cell, photo, cams, uv01, logrgb, ncam, smooth=0.03, ridge=0.0003, anch
     stats["gain_range"] = np.exp([fields.min(), fields.max()]).round(3).tolist()
     stats["photo_level_rms"] = float(np.sqrt(np.mean(levels[:, 0] ** 2)))
     return fields, levels, stats
+
+
+def restrain(photo, along, side, raw, even, length, reach=6.0):
+    """Log gain on a grid along and across the road that keeps the correction from adding contrast across it.
+
+    photo, along, side, raw, even: per sample its photograph, metres along and left of the driven line, and log
+    brightness before and after the correction. Both are compared with the driven lane inside each photograph. Where
+    they disagree the smaller contrast wins, or none when they differ in sign. The result is smooth over `reach` metres
+    along the road and the same for every photograph, so it can add neither bands nor steps between photographs.
+    """
+    rows, cols = int(np.ceil(length / ALONG)) + 1, round(2 * HALF / ACROSS) + 1
+    near = np.abs(side) <= HALF
+    photo, raw, even = photo[near], raw[near], even[near]
+    row = np.clip(np.rint(along[near] / ALONG).astype(int), 0, rows - 1)
+    col = np.rint((side[near] + HALF) / ACROSS).astype(int)
+    view = photo * rows + row
+    lane = np.abs(side[near]) < LANE
+    size = view.max() + 1
+    inside = np.bincount(view[lane], minlength=size)
+    usable = inside[view] >= 5
+    profiles = []
+    weight = np.zeros((rows, cols))
+    np.add.at(weight, (row[usable], col[usable]), 1)
+    blur = lambda a: gaussian_filter1d(a, reach / ALONG, axis=0, mode="nearest")
+    for value in (raw, even):
+        level = np.bincount(view[lane], value[lane], minlength=size) / np.maximum(inside, 1)
+        total = np.zeros((rows, cols))
+        np.add.at(total, (row[usable], col[usable]), (value - level[view])[usable])
+        profile = blur(total) / np.maximum(blur(weight), 1e-6)
+        # Continue the outermost measured column, and drop lane markings, which are narrower than the filter.
+        for line, known in zip(profile, blur(weight) > 1):
+            line[:] = np.interp(np.arange(cols), np.flatnonzero(known), line[known]) if known.any() else 0
+        profiles.append(median_filter(profile, (1, 5), mode="nearest"))
+    before, after = profiles
+    target = np.median([before, after, np.zeros_like(after)], 0)
+    grid = gaussian_filter1d(target - after, 1.0, axis=1, mode="nearest")
+    return np.clip(grid - grid[:, cols // 2 - 1 : cols // 2 + 2].mean(1, keepdims=True), -CLIP, CLIP)
+
+
+def on_road(grid, along, side):
+    """Bilinear lookup in a `restrain` grid; positions beyond its edge take the edge value."""
+    y = np.clip(along / ALONG, 0, len(grid) - 1.001)
+    x = np.clip((side + HALF) / ACROSS, 0, grid.shape[1] - 1.001)
+    j, i = y.astype(int), x.astype(int)
+    b, a = y - j, x - i
+    row = lambda j: grid[j, i] * (1 - a) + grid[j, i + 1] * a
+    return row(j) * (1 - b) + row(j + 1) * b
