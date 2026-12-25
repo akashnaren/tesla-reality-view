@@ -196,6 +196,30 @@ def bake_movers():
     shutil.copy2(dst / "objects.json", "work/run/objects.json")
 
 
+def settle(path):
+    """Move the vehicle tracks from the causal trajectory's world, where they are tracked, to the smoothed one.
+
+    The atlas, the stitched road and drive.json all use the smoothed trajectory. The two can be metres apart on a
+    curve, so each pose keeps its place relative to the car at its own time.
+    """
+    # Imported here like in the other stages: this module also loads before the workspace has a rig.
+    import numpy as np
+    from pipeline.common.rig import Trajectory
+
+    causal, smooth = Trajectory("poses/ego_causal.npz"), Trajectory("poses/ego.npz")
+    scene = read(path)
+    for o in scene["objects"]:
+        k = o["track"]
+        t = np.array(k["t"])
+        move = smooth.T_world_ego(t) @ np.linalg.inv(causal.T_world_ego(t))
+        xyz1 = np.stack([k["x"], k["y"], k["z"], np.ones(len(t))], 1)
+        for axis, v in zip("xyz", np.einsum("nij,nj->ni", move, xyz1)[:, :3].T):
+            k[axis] = v.round(6).tolist()
+        yaw = np.array(k["yaw"]) + np.arctan2(move[:, 1, 0], move[:, 0, 0])
+        k["yaw"] = yaw.round(6).tolist()
+    write(path, scene)
+
+
 def publish(src, objs, atlas, tier):
     from drive import sig
     from transactions import content_signature
@@ -214,6 +238,7 @@ def publish(src, objs, atlas, tier):
     shutil.copytree(atlas, out / "ground")
     shutil.copytree(objs / "objects", out / "objects")
     shutil.copy2(objs / "objects.json", out / "objects.json")
+    settle(out / "objects.json")
     cache(out)
     mp = read(out / "map.json")
     gr = read(out / "ground/ground.json")
@@ -381,8 +406,8 @@ def reconstruct(stage):
         tracking()
         bake_movers()
     elif stage == "publish":
-        # The atlas and the movers are placed with the smoothed trajectory. The live tiles use the causal one,
-        # which can be metres away from it on a curve.
+        # The atlas is placed with the smoothed trajectory. The live tiles use the causal one, which can be metres
+        # away from it on a curve.
         publish(
             Path("scene/road-stitched-v2"),
             Path("work/run"),
