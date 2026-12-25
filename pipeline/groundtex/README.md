@@ -26,6 +26,26 @@ export PYTHONPATH="$PWD/envs/stitch/lib/python3.12/site-packages"
 
 This is POSIX shell syntax. The optional `prepare` driver starts the whole-drive fit while the base pass is still building; it reuses the early candidate's local warp, and recomputes its colours from the native frames. It expects that early candidate under `work/groundtex-candidate/{ground,state}`. Use the direct `refine` invocation above for a fresh standalone run.
 
+### Night flat field (opt-in)
+
+`GT_FLATFIELD=1` fits one gain field per camera, in image coordinates, before the first interval is stitched. It removes what stays fixed to the lens or the car: headlamp and tail-lamp falloff, vignetting, and the exposure and white-balance offset between the four cameras. The fit ([flatfield.py](flatfield.py)) only compares different looks at the same road cell, so paint and street lighting cancel out; a lane line that stays at a constant offset from the car is not mistaken for lamp pattern. The front camera's mean exposure and colour are the reference. It needs road masks on the scheduled frames and writes `flatfield.npz` and `flatfield.json` into `GT_WORK`, which must be fresh. Without the variable the output is unchanged.
+
+```sh
+GT_FLATFIELD=1 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
+```
+
+The viewer already adds its own headlamp pools in night mode, so the atlas does not need the recorded ones.
+
+Limits: what the overlaps cannot see is left alone. On a straight road a cell is always seen at the same lateral offset, so sideways lamp falloff largely stays. Gains are bounded to e^±1, and lifting dim areas also lifts their noise. It does not fix geometry: misregistered overlaps still smear.
+
+Regression check, synthetic road only, no footage or GPU:
+
+```sh
+python -m pipeline.groundtex.flat_eval --out /tmp/flat-eval
+```
+
+It renders four fisheye cameras over a known road, runs this stage with the variable off and on, scores the exported tiles against the truth, writes `metrics.json` and top-view PNGs, and exits non-zero if a gate fails.
+
 ### What is sampled
 
 1. Select physically distinct exposures from *all* native frame times: one front view per 1.5 m of travel and one per 3.5 m for each other lens. Prefer a frame with actual semantic and mover masks when available. Omit the stitch physical holdout and reserve every 29th frame (index modulo 29 = 7). Use the row-timed camera-to-ground map, calibrated vignette/exposure, Jacobian resolution in its worst direction, actual image detail, range and mask margin. No assumed shutter speed, blur inversion or sharpening filter.

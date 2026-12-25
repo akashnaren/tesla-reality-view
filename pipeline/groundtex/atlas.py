@@ -14,6 +14,7 @@ from pipeline.common.rig import Trajectory, load_rig, frame_table
 from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
+from pipeline.groundtex import flatfield
 
 C = 0.04
 N = 256
@@ -22,6 +23,8 @@ G = 8
 W = Path(os.getenv("GT_WORK", "work/groundtex"))
 OUT = Path(os.getenv("GT_OUT", "scene/stitched-opt-v4/ground"))
 ROAD = Path("scene/road-stitched-v2")
+FLAT = os.getenv("GT_FLATFIELD") == "1"
+FLAT_PITCH = 0.20
 from pipeline.common.cams import CAMS
 cv.setNumThreads(1)
 
@@ -285,22 +288,33 @@ def image(c, n, half):
     )
 
 
+@lru_cache(1)
+def flatfields():
+    path = W / "flatfield.npz"
+    if not (FLAT and path.exists()):
+        return None
+    with np.load(path) as f:
+        return dict(zip(f["names"].tolist(), f["fields"]))
+
+
 @lru_cache(24)
 def gainmap(c, n):
     ph = inputs()[2]
     i, g, v = ph.params(c, n)
     x, y = np.meshgrid((np.arange(65) + 0.5) / 65, (np.arange(49) + 0.5) / 49)
-    gain = np.exp(
-        np.clip(g + basis(np.stack([x, y], -1).reshape(-1, 2)) @ v, -0.65, 0.65)
-    ).reshape(49, 65, 3)
-    return gain[:, :, ::-1].astype("f")
+    uv = np.stack([x, y], -1).reshape(-1, 2)
+    log = np.clip(g + basis(uv) @ v, -0.65, 0.65)
+    fields = flatfields()
+    if fields is not None:
+        log = log + flatfield.evaluate(fields[c], uv)
+    return np.exp(log).reshape(49, 65, 3)[:, :, ::-1].astype("f")
 
 
-def photo(r, uv, half):
+def photo(r, uv, half, source=None):
     c = r["cam"]
     n = r["n"]
     cam = inputs()[1][c]
-    raw = sam(image(c, n, half), uv, cam)
+    raw = sam(image(c, n, half) if source is None else source, uv, cam)
     gain = sam(
         gainmap(c, n),
         uv.clip(
@@ -368,6 +382,57 @@ def coarse(r):
     )
     q = np.where(valid, q, 0).astype("f")
     return box, bgr, q, sem
+
+
+def flat_samples(r):
+    """Ground cells this observation sees on the road, with image position and log RGB."""
+    tr, rig, _ = inputs()
+    c, n = r["cam"], r["n"]
+    cam = rig[c]
+    if n not in files(c, "road"):
+        return None
+    (x, y, w, h), pos, ra = footprint(r)
+    lo = np.floor(np.array([x, y]) * C / FLAT_PITCH).astype(int)
+    hi = np.ceil(np.array([x + w, y + h]) * C / FLAT_PITCH).astype(int)
+    ix, iy = np.meshgrid(np.arange(lo[0], hi[0]), np.arange(lo[1], hi[1]))
+    xy = (np.stack((ix, iy), -1) + 0.5) * FLAT_PITCH
+    uv = ground_to_pixels(cam, tr, r["t"], xy, 40)[0].astype("f")
+    d = np.linalg.norm(xy - pos, axis=-1)
+    valid = cam.mask_at(uv) & (d < ra) & (d > 1.5)
+    for kind in ["road", "sky", "dyn", "remove"]:
+        if n not in files(c, kind):
+            continue
+        root = (
+            Path("maps/movers-v1/remove") if kind == "remove" else Path("masks") / kind
+        )
+        m = sam(np.uint8(cv.imread(str(root / c / f"{n:06d}.png"), -1) > 0), uv, cam, True)
+        valid &= (m > 0) if kind == "road" else (m == 0)
+    if not valid.any():
+        return None
+    im = cv.GaussianBlur(image(c, n, True), (0, 0), 1.5)
+    rgb = photo(r, uv, True, im).astype("f")[valid][:, ::-1]
+    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3)
+    cell = (ix[valid].astype("i8") << 32) + iy[valid]
+    return cell[keep], (uv[valid] / [cam.width, cam.height])[keep], np.log(rgb[keep] + 4)
+
+
+def fit_flatfields(workers):
+    tr = inputs()[0]
+    rows = schedule(tr.t[0], tr.t[-1])
+    with ThreadPoolExecutor(workers) as ex:
+        found = [(r, s) for r, s in zip(rows, ex.map(flat_samples, rows)) if s]
+    if not found:
+        raise ValueError("flat field needs road masks on the scheduled frames")
+    cell, uv, value = (np.concatenate([s[k] for _, s in found]) for k in range(3))
+    cam = np.concatenate([np.full(len(s[0]), CAMS.index(r["cam"])) for r, s in found])
+    fields, stats = flatfield.solve(cell, cam, uv, value, len(CAMS))
+    tmp = W / "flatfield.tmp.npz"
+    np.savez(tmp, names=np.array(CAMS), fields=fields)
+    tmp.replace(W / "flatfield.npz")
+    dump(W / "flatfield.json", stats)
+    flatfields.cache_clear()
+    gainmap.cache_clear()
+    print("flatfield", json.dumps(stats), flush=True)
 
 
 def registration(old, rgb, valid):
@@ -629,6 +694,10 @@ def run(t0, t1, workers):
     obs = []
     manifest = {}
     phases = []
+    if FLAT and not (W / "flatfield.npz").exists():
+        if (W / "observations.json").exists():
+            raise ValueError("GT_FLATFIELD=1 needs a fresh GT_WORK: this state was built without it")
+        fit_flatfields(workers)
     if (W / "observations.json").exists():
         obs = read(W / "observations.json")
         prior = read(OUT / "ground.json")
