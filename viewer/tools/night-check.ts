@@ -7,8 +7,9 @@
 // the working tree's, night toggle off and on, through tools/capture.ts, and writes the frames, labelled sheets and
 // metrics.json to --out (default viewer/out/night-check). Exits 1 when the working tree
 //   - darkens a night recording again when the toggle is on,
-//   - shows a night recording without a panorama (map.json's sky_luma only) under a bright sky, or
-//   - changes any day frame, or the night recording with a panorama and the toggle off, against --base.
+//   - shows a night recording without a panorama (map.json's sky_luma only) under a bright sky,
+//   - loses the car's night fill on a night recording, or
+//   - changes any day frame, or the night recording with a panorama and the toggle off (the car aside), against --base.
 //
 // All scenes are SYNTHETIC: one straight street, written here from fixed formulas, with the same geometry in each.
 // "Recorded at night" means its colours and its sky panorama are dark before the viewer sees them. They exercise the
@@ -227,6 +228,10 @@ const REGIONS: Record<string, [number, number, number, number]> = {
   "facades (splats)": [0.02, 0.3, 0.25, 0.5],
   sky: [0.3, 0.02, 0.7, 0.18],
 };
+/** the car in the car view */
+const CAR: [number, number, number, number] = [0.45, 0.53, 0.55, 0.7];
+/** the lamps move the car's pixels by up to 16 when toggled; trim that lost its night fill, by about 50 */
+const CAR_TOGGLE_MAX = 30;
 /** mean luminance, 0..255 display code values */
 function luma(img: Img, [x0, y0, x1, y1]: [number, number, number, number]) {
   let s = 0, n = 0;
@@ -237,14 +242,20 @@ function luma(img: Img, [x0, y0, x1, y1]: [number, number, number, number]) {
   }
   return s / n;
 }
-function difference(a: Img, b: Img) {
-  let max = 0, sum = 0;
-  for (let i = 0; i < a.data.length; i++) {
-    const d = Math.abs(a.data[i] - b.data[i]);
-    max = Math.max(max, d);
-    sum += d;
+/** over the whole frame, or only inside or outside the car's box */
+function difference(a: Img, b: Img, part: "all" | "car" | "around car" = "all") {
+  let max = 0, sum = 0, n = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const inCar = x >= CAR[0] * W && x < CAR[2] * W && y >= CAR[1] * H && y < CAR[3] * H;
+    if (part !== "all" && inCar !== (part === "car")) continue;
+    for (let i = (y * W + x) * 3, end = i + 3; i < end; i++) {
+      const d = Math.abs(a.data[i] - b.data[i]);
+      max = Math.max(max, d);
+      sum += d;
+      n++;
+    }
   }
-  return { max, mean: +(sum / a.data.length).toFixed(4) };
+  return { max, mean: +(sum / n).toFixed(4) };
 }
 
 async function sheet(light: Capture, view: View) {
@@ -276,23 +287,32 @@ async function main() {
       }));
     }
     for (const v of viewsOf(l)) {
-      for (const t of TOGGLES) changed[`${l} ${v} toggle ${t}`] = difference(...(await Promise.all(BUILDS.map((b) => frame(shotId(l, v, t, b)))) as [Img, Img]));
+      for (const t of TOGGLES) {
+        const [a, b] = await Promise.all(BUILDS.map((b) => frame(shotId(l, v, t, b))));
+        // older builds can leave the car's trim black on a night recording, when its model loads late
+        const around = l === "night" && v === "car" && t === "off";
+        changed[`${l} ${v} toggle ${t}${around ? ", around the car" : ""}`] = difference(a, b, around ? "around car" : "all");
+      }
       await sheet(l, v);
     }
   }
   const failures: string[] = [];
+  const [carOff, carOn] = await Promise.all(TOGGLES.map((t) => frame(shotId("night", "car", t, "after"))));
+  const car = difference(carOff, carOn, "car");
+  if (car.max > CAR_TOGGLE_MAX) failures.push(`night recording, car: the toggle changes it by up to ${car.max}/255, its trim lost the night fill`);
   for (const l of ["night", "night-nosky"] as const) for (const [k, v] of Object.entries(kept[l].after)) if (v.kept < 0.95 || v.kept > 1.05) failures.push(`${l} recording, ${k}: the toggle changes brightness to ${v.kept} of the recording`);
   if (kept["night-nosky"].after.sky.off > 40) failures.push(`night-nosky recording: sky luminance ${kept["night-nosky"].after.sky.off} with the toggle off`);
   for (const [k, v] of Object.entries(changed)) if (!/^night-nosky |^night .* on$/.test(k) && v.max > 0) failures.push(`${k}: differs from ${BASE} by up to ${v.max}/255`);
   for (const id of await unsettled()) failures.push(`${id}: the frame did not settle`);
 
-  writeFileSync(path.join(OUT, "metrics.json"), JSON.stringify({ synthetic: true, base: BASE, size: [W, H], T, luminance: kept, before_after_difference: changed, failures }, null, 1));
+  writeFileSync(path.join(OUT, "metrics.json"), JSON.stringify({ synthetic: true, base: BASE, size: [W, H], T, luminance: kept, before_after_difference: changed, night_car_toggle_difference: car, failures }, null, 1));
   for (const l of CAPTURES) for (const b of BUILDS) {
     console.log(`\n${l} recording, ${b}: mean luminance toggle off -> on (share kept)`);
     for (const [k, v] of Object.entries(kept[l][b])) console.log(`  ${k.padEnd(20)} ${v.off} -> ${v.on} (${v.kept})`);
   }
   console.log("\nbefore against after, per channel (0..255)");
   for (const [k, v] of Object.entries(changed)) console.log(`  ${k.padEnd(24)} max ${v.max}, mean ${v.mean}`);
+  console.log(`\nnight recording, after: the toggle changes the car by up to ${car.max}`);
   console.log(failures.length ? `\nFAIL\n  ${failures.join("\n  ")}` : "\nPASS");
   process.exit(failures.length ? 1 : 0);
 }
