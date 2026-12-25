@@ -1,24 +1,47 @@
 # Tesla Reality View
 
-4-camera 3D Gaussian Splatting from Tesla Dashcam footage, running on Apple Silicon.
+4-camera 3D Gaussian Splatting from Tesla Dashcam footage, running end to end on Apple Silicon.
 
-This repository is a patched copy of [R44VC0RP/dashsplat](https://github.com/R44VC0RP/dashsplat) by Ryan Vogel, based on commit `56c652f`. Upstream dashsplat rebuilds an orbitable 3D scene from a six-camera HW4 Tesla Model 3 drive. This fork adapts that pipeline to **four** `1280×960` cameras (front, back, left repeater, right repeater; no B-pillar cameras) and runs it end to end on an Apple Silicon Mac with PyTorch MPS and `metalsplat`.
+This repository is a patched copy of [R44VC0RP/dashsplat](https://github.com/R44VC0RP/dashsplat) by Ryan Vogel, based on commit `56c652f`. Upstream dashsplat rebuilds an orbitable 3D scene from a six-camera HW4 Tesla Model 3 drive. This fork adapts that pipeline to **four** `1280×960` cameras (front, back, left repeater, right repeater; no B-pillar cameras) and runs it on an Apple Silicon Mac with PyTorch MPS and `metalsplat`. It is an ongoing project: the Millbrae night drive below is the first full reconstruction, and later iterations are listed under [Roadmap](#roadmap).
 
 The ego car in the viewer is a pre-Juniper 2021–2023 Tesla Model Y in Pearl White, night-lit, with four wheel pivots.
 
-## Millbrae night drive
+## How it works
 
-Full Geometry reconstruction of a 60-second night drive at the 101 S Millbrae offramp, finished in **2 h 15 m**:
+One command, `pipeline/run/drive.py`, takes the raw clips to a published scene. The preview tier builds the trajectory, the calibrated rig, the road, and the vehicle tracks. The Full Geometry tier (`--quality full`) adds production depth and masks, vehicle removal, teacher views, and the splat fit.
 
-- 85 tiles
-- 3.06 million static splats
-- 52 tracked movers
+| Stage | What it does |
+| --- | --- |
+| SEI decode ([`pipeline/ingest`](pipeline/ingest/ingest.py)) | Decodes the four camera streams and reads the telemetry Tesla embeds in each frame's SEI metadata (speed, heading, GPS, steering), then dead-reckons a trajectory |
+| 4-camera self-calibration ([`pipeline/calib`](pipeline/calib/README.md)) | Solves each lens and its pose on the car from the footage itself. With no B-pillar cameras, time-shifted front-to-repeater pairs link the front camera to the repeaters. On the Millbrae drive the fit landed at **0.76–1.01 px RMS** |
+| Poses and road ([`pipeline/poses`](pipeline/poses/README.md), [`pipeline/road`](pipeline/road/README.md)) | A 6-degree-of-freedom trajectory for the drive, road-relative attitude, and a bird's-eye road mosaic |
+| Masks ([`pipeline/masks`](pipeline/masks/README.md)) | Sky, road, vehicle, and person masks from Mask2Former Swin-L (Cityscapes panoptic) |
+| Depth ([`pipeline/depth`](pipeline/depth/README.md)) | Metric, pose-conditioned depth from Depth Anything 3 (`DA3-LARGE-1.1`) |
+| Ground atlas ([`pipeline/groundtex`](pipeline/groundtex/README.md)) | The road as a photographic texture on a height mesh |
+| Splat scenes ([`pipeline/livemap`](pipeline/livemap/README.md), [`pipeline/stitch`](pipeline/stitch/README.md)) | Static surroundings fitted as 3D Gaussian splats by [`metalsplat`](https://github.com/tchauffi/metalsplat) on the Apple GPU through PyTorch MPS, published as streamed tiles |
+| Movers ([`pipeline/movers`](pipeline/movers/README.md)) | Other vehicles tracked along smoothed tracks; the viewer draws clean stand-in models for them |
+| Viewer ([`viewer`](viewer/README.md)) | three.js and Spark in the browser: streams tiles and plays the drive back from behind the ego car |
 
-The four-camera self-calibration landed at **0.76–1.01 px RMS**. The viewer uses a dark night sky and a HUD clock that starts at 9:51 PM.
+The generated chase view from upstream (`pipeline/genfill`, NVIDIA Difix3D) is not part of the Millbrae result; see [Limitations](#limitations).
+
+## Demo
+
+Full Geometry reconstruction of a 60-second night drive at the 101 S Millbrae offramp, run on an M6 Mac mini with 16 GB of unified memory.
+
+| Measure | Result |
+| --- | --- |
+| Footage | 60 s, four `1280×960` cameras, night |
+| Tier | Full Geometry (`--quality full`) |
+| Wall time | 2 h 15 m |
+| Machine | M6 Mac mini, 16 GB unified memory, PyTorch MPS + `metalsplat` |
+| Tiles | 85 |
+| Static splats | 3.06 million |
+| Tracked movers | 52 |
+| 4-camera self-calibration | 0.76–1.01 px RMS |
 
 ![Chase view at 5 seconds, HUD clock 9:51 PM](docs/media/modely-real-t5.0.png)
 
-*Rendered chase view at 5 s of the Millbrae reconstruction.*
+*Rendered chase view at 5 s of the Millbrae reconstruction, with the dark night sky and the 9:51 PM HUD clock.*
 
 ![Chase view at 15 seconds](docs/media/modely-real-t15.0.png)
 
@@ -28,24 +51,54 @@ The four-camera self-calibration landed at **0.76–1.01 px RMS**. The viewer us
 
 *Close crop of the Pearl White pre-Juniper Model Y.*
 
-**Demo video (60 s):** [docs/media/millbrae-full-60s-modely.mp4](docs/media/millbrae-full-60s-modely.mp4)
+| Media | Link |
+| --- | --- |
+| Demo video (60 s) | [docs/media/millbrae-full-60s-modely.mp4](docs/media/millbrae-full-60s-modely.mp4) |
+| Chase view at 5 s | [docs/media/modely-real-t5.0.png](docs/media/modely-real-t5.0.png) |
+| Chase view at 15 s | [docs/media/modely-real-t15.0.png](docs/media/modely-real-t15.0.png) |
+| Ego car crop | [docs/media/modely-real-t5-crop.png](docs/media/modely-real-t5-crop.png) |
 
 These files are rendered reconstructions. Raw dashcam clips, model weights, and GPS-bearing SEI or scene dumps are not included.
+
+## Viewer and ego car
+
+- **Night sky.** The viewer detects a night sky panorama and switches the sky dome, horizon, and car lighting to night, so the sky reads as dark rather than as a dimmed daytime sky.
+- **HUD clock.** The HUD clock starts at 9:51 PM on 7 September 2026, matching the recording, and the Memory legend counts four cameras instead of six.
+- **Model Y ego car.** `viewer/public/models/modely2023.glb` is a genuine pre-Juniper 2021–2023 Tesla Model Y in Pearl White, lit for night, with four wheel pivots (`wheel_fl`, `wheel_fr`, `wheel_rl`, `wheel_rr`) that roll with distance driven and steer the front wheels. It was prepared as the ego car and meshopt-compressed (`EXT_meshopt_compression`) from 18.2 MB to 8.28 MB. The upstream Model 3 stays as the stand-in for tracked traffic.
 
 ## What changed for four cameras
 
 The upstream pipeline assumed six cameras and the two B-pillar lenses. The patches:
 
-- Add `pipeline/common/cams.py`, which selects the four-camera HW3 Model Y set by default (`front`, `back`, `left_repeater`, `right_repeater`). Set `RS_CAMS=6` to restore the six-camera HW4 set.
+- Add [`pipeline/common/cams.py`](pipeline/common/cams.py), which selects the four-camera HW3 Model Y set by default (`front`, `back`, `left_repeater`, `right_repeater`). Set `RS_CAMS=6` to restore the six-camera HW4 set.
 - Generalize hardcoded camera counts in ingest, calibration, poses, road, depth, photo, ground atlas, live map, stitch, and the runner so those stages follow the active camera list.
 - Add time-shifted front-to-repeater calibration pairs, because the four-camera rig has no pillar cameras to link the front camera to the repeaters.
-- Add `pipeline/calib/build_prior_rig.py`, a Model Y HW3 prior rig used only as a fallback if a night bundle adjustment has too few cross-lens matches.
+- Add [`pipeline/calib/build_prior_rig.py`](pipeline/calib/build_prior_rig.py), a Model Y HW3 prior rig used only as a fallback if a night bundle adjustment has too few cross-lens matches.
 - Load `viewer/public/models/modely2023.glb` as the ego car, and keep the upstream Model 3 for clean traffic vehicles.
 - Detect a night sky panorama and switch the sky dome, horizon, and car lighting to night.
 - Set the HUD clock to 9:51 PM on 7 September 2026 and change the Memory legend from six cameras to four.
 - Import `NC` in `pipeline/photo/live_v2.py`, which the four-camera edit used without importing.
 
 The original upstream README is kept as [README-upstream.md](README-upstream.md).
+
+## Limitations
+
+- **Night depth.** At night the surroundings away from the headlights and streetlights are dark, so depth has a low signal-to-noise ratio there. Geometry is strongest on the lit road and weaker in the dark background.
+- **Headlight glare.** Oncoming headlights and reflections bloom in the source frames and carry into the splats; there is no glare mask yet.
+- **Difix3D memory.** The upstream generated chase view runs NVIDIA Difix3D, which needs about 14 GB on MPS in fp16. That does not fit comfortably beside the rest of the pipeline in 16 GB of unified memory, so the Millbrae demo is the splat reconstruction without the generative pass.
+- **Not real time.** The 60-second night drive took 2 h 15 m of compute on the Mac mini.
+- **One drive so far.** The four-camera path has been run on this one night recording. Daytime footage and six-camera clips are not yet tested on this fork.
+
+## Roadmap
+
+Planned next iterations for this project:
+
+| Iteration | Goal |
+| --- | --- |
+| Daytime clips | Run the four-camera path on daytime footage and compare calibration, depth, and splat quality with the night result |
+| Six-camera clips | Run HW4 six-camera recordings (`RS_CAMS=6`) through the same Apple Silicon path |
+| Shadow-lift and glare-masking v3 | Lift detail in dark regions and mask headlight glare before depth and splat fitting |
+| Cloud-GPU Difix | Run the Difix3D generated chase view on a cloud GPU, where its memory footprint is not limited by 16 GB of unified memory |
 
 ## Setup and run
 
@@ -77,6 +130,21 @@ Open `http://127.0.0.1:8090/?scene=my-drive`.
 Model weights are downloaded at run time and are not in this repository. Several of those models are non-commercial. See [THIRD_PARTY.md](THIRD_PARTY.md).
 
 An NVIDIA Linux path from upstream is described in [README-upstream.md](README-upstream.md) and [pipeline/cuda](pipeline/cuda/README.md). The Millbrae result above was produced on Apple Silicon.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| [`pipeline/`](pipeline/) | Ingest, calibration, poses, road, masks, depth, ground atlas, splat fitting, movers, and the runner |
+| [`pipeline/common/cams.py`](pipeline/common/cams.py) | Four-camera or six-camera selection (`RS_CAMS`) |
+| [`pipeline/run/`](pipeline/run/) | One-command, resumable runner (`drive.py`) |
+| [`viewer/`](viewer/) | Browser viewer, including the Model Y ego car in [`viewer/public/models/`](viewer/public/models/) |
+| [`deploy/`](deploy/) | Local viewer server |
+| [`docs/media/`](docs/media/) | Rendered Millbrae demo video and stills |
+| [`research/`](research/) | Upstream research notes |
+| [`README-upstream.md`](README-upstream.md) | Original dashsplat README |
+| [`THIRD_PARTY.md`](THIRD_PARTY.md) | Models, weights, and their licences |
+| [`NOTICE`](NOTICE) | Licence notices and attribution |
 
 ## Licence and attribution
 
