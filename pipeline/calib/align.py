@@ -43,7 +43,10 @@ def align(s):
     cy = np.mean(pp[2:, 1])
     raw = pp[1, 0] - fit[0]
     cx = min(fit[0], pp[1, 0] + 0.977)
-    centre = np.array([cx, cy, height]) @ axes.T
+    slope = float(gr.get("cross_slope", 0.0))
+    centre = np.array([cx, cy, height + slope * cy]) @ axes.T
+    if slope:  # A measured cross-slope is rig roll left in the solver's frame: put +z along the road normal.
+        axes = axes @ Rot.from_euler("x", np.arctan(slope)).as_matrix()
     return (
         axes,
         centre,

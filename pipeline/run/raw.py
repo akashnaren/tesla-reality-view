@@ -20,7 +20,7 @@ def write(path, obj):
 
 
 def inventory(source, bounds, rig_path):
-    rig = json.loads(Path(rig_path).read_text())["cameras"]
+    rig = json.loads(Path(rig_path).read_text())["cameras"] if rig_path else {}
     groups = {}
     for p in sorted(Path(source).rglob("*.mp4")):
         name, sep, c = p.stem.rpartition("-")
@@ -47,7 +47,9 @@ def inventory(source, bounds, rig_path):
         for c in CAMS:
             with av.open(paths[c]) as f:
                 st = f.streams.video[0]
-                if (st.width, st.height) != (rig[c]["width"], rig[c]["height"]):
+                # Without a rig to match, the first group sets the size the others must have.
+                size = rig.setdefault(c, dict(width=st.width, height=st.height))
+                if (st.width, st.height) != (size["width"], size["height"]):
                     raise ValueError(
                         f"incompatible rig/resolution: {name} {c}: {st.width}x{st.height}"
                     )

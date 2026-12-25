@@ -19,6 +19,11 @@ address. To run it elsewhere:
   `pipeline/cuda/setup-drive.sh` builds them on Linux; on a Mac follow the same steps with Homebrew
   (`brew install ceres-solver cmake`) in place of apt. The rig check's thresholds (`rig-baseline.json`) were
   measured on the author's car.
+- With the four-camera set you do not need an installed rig: `--rig calibrate` solves one from the clips and prints a
+  confidence level per camera. If the evidence is too weak it says why, then uses the installed rig, or the nominal
+  HW3 rig when none is installed, and stops if the drive's own frames contradict both. See
+  [calib/README.md](../calib/README.md#short-four-camera-drives). The other `--rig` modes need an installed rig, and
+  `verify` and `refit` are for six cameras.
 - `install.sh` copies the runner to a second machine with `ferry`; you do not need it.
 
 ## Stage inventory (before implementation)

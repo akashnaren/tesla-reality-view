@@ -34,6 +34,7 @@ from transactions import (
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.getenv("RS_INSTALL", HERE.parents[1])).resolve()
+sys.path.append(str(HOME))  # for `pipeline.*` when started as a script
 PREVIEW = [
     "inventory",
     "ingest",
@@ -181,6 +182,12 @@ def outputs(root, k):
 # Bump for changed producer environment/arguments; the actual controller digest
 # is recorded independently as runner_version on every invocation.
 DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6c82"
+
+
+def calibrate_inputs():
+    """An installed rig is only the fallback here, so it may be missing."""
+    found = {n: sig(HOME / "calib" / n) for n in ("rig.json", "masks") if (HOME / "calib" / n).exists()}
+    return dict(rig_mode="calibrate", rig_ba=sig(HOME / "work/calib/build/rig_ba"), fallback=found)
 
 
 def sources(stage, legacy=None):
@@ -542,9 +549,11 @@ def run(a):
                 forced = True
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
-            if k in ("inventory", "calibration"):
+            if k in ("inventory", "calibration") and a.rig != "calibrate":
                 inputs["installed_rig"] = sig(HOME / "calib/rig.json")
-            if k == "calibration":
+            if k == "calibration" and a.rig == "calibrate":
+                inputs.update(calibrate_inputs())
+            elif k == "calibration":
                 inputs["installed_masks"] = sig(HOME / "calib/masks")
                 inputs["rig_mode"] = a.rig
                 if a.rig != "stored":
@@ -757,6 +766,8 @@ def run(a):
                         measured = read(receipt)
                         r["rig"] = measured
                         r["warnings"] = measured["warnings"]
+                        for line in measured.get("message", []):
+                            print(line, flush=True)
                 r["commands_run"] = [
                     line[2:]
                     for line in log.read_text(errors="replace").splitlines()
@@ -809,9 +820,10 @@ if __name__ == "__main__":
     r.add_argument("--name", required=True)
     r.add_argument(
         "--rig",
-        choices=["stored", "verify", "refit"],
+        choices=["stored", "verify", "refit", "calibrate"],
         default="verify",
-        help="hardware compatibility gate; explicit refit requires supported motion and improvement on reserved images",
+        help="hardware compatibility gate; explicit refit requires supported motion and improvement on reserved images; "
+        "calibrate solves a four-camera rig from this drive and falls back to an installed or nominal rig",
     )
     r.add_argument("--quality", choices=["preview", "full"], default="preview")
     g = r.add_mutually_exclusive_group()

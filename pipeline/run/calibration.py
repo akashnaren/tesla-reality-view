@@ -18,7 +18,9 @@ from raw import write
 from stages import HOME, binlink, read
 
 sys.path.insert(0, str(HOME / "pipeline/calib"))
+import short
 from deliver import bundle, transfers
+from evidence import over_limit, score
 from features import CAMS, W, extract, match
 from ground import measure
 from solve import B, Scene
@@ -456,8 +458,76 @@ def target_map():
     return [{c: {} for c in CAMS} for _ in range(2)]
 
 
+def fallbacks(sizes):
+    """Rigs to use when the drive cannot calibrate itself, best first."""
+    path = HOME / "calib/rig.json"
+    if path.is_file() and (HOME / "calib/masks").is_dir():
+        saved = read(path)
+        size = {c: [q["width"], q["height"]] for c, q in saved["cameras"].items()}
+        if size == sizes:
+            yield "installed", saved
+    yield "nominal", dict(source="nominal HW3 prior, not measured on this car", cameras=short.nominal(sizes))
+
+
+def self_calibrate():
+    """Calibrate this drive from its own clips; otherwise use the best rig that its frames do not contradict."""
+    if len(CAMS) != 4:
+        raise ValueError("--rig calibrate is for the four-camera set; use --rig refit with six cameras")
+    sizes = read("data/drive/meta.json")["sizes"]
+    W.mkdir(parents=True, exist_ok=True)
+    binlink(HOME / "work/calib/build/rig_ba", W / "build/rig_ba")
+    cameras, measured = short.calibrate()
+    report = dict(mode="calibrate", selected=None, warnings=[], calibration=measured)
+    table = measured.get("table", [])
+    if cameras:
+        rig = dict(source="short-drive self-calibration", cameras=cameras)
+        low = [f"{c}: {q['why']}" for c, q in measured["confidence"].items() if q["level"] == "low"]
+        report.update(selected="calibrated", warnings=low)
+        report["message"] = ["Calibrated the four cameras from this drive.", *table, *("WARNING: " + w for w in low)]
+    else:
+        report["warnings"].append("not calibrated from this drive: " + measured["reason"])
+        report["fallback_check"] = checks = {}
+        for name, rig in fallbacks(sizes):
+            if measured.get("frames"):
+                try:
+                    checks[name] = held = score(rig["cameras"])
+                except short.SOLVER_ERRORS:
+                    # Unlike a rig someone measured, a guess that explains none of these frames gets no benefit of doubt.
+                    report["warnings"].append(f"{name} rig cannot reproduce the held-out road")
+                    if name == "nominal":
+                        continue
+                else:
+                    bad = over_limit(held)
+                    if bad:
+                        misses = ", ".join(f"{c} {v:.1f} px" for c, v in bad.items())
+                        report["warnings"].append(f"{name} rig does not fit this drive: {misses}")
+                        continue
+            else:
+                report["warnings"].append(f"{name} rig is unchecked: the drive has too little evidence to test it")
+            report["selected"] = name
+            break
+        text = {
+            "installed": "Using the installed rig instead.",
+            "nominal": "Using the nominal HW3 rig instead. It is a guess, not a measurement of this car: expect "
+            "misaligned cameras, and calibrate from a longer drive with turns before trusting the scene.",
+            None: "No usable rig: record a longer drive with turns, or install a calibrated rig.",
+        }[report["selected"]]
+        report["message"] = ["WARNING: " + w for w in report["warnings"]] + [text, *table]
+    write(W / "verification.json", report)
+    if report["selected"] is None:
+        raise ValueError("no usable rig: " + "; ".join(report["warnings"]))
+    if report["selected"] == "installed":
+        shutil.copytree(HOME / "calib/masks", "calib/masks", dirs_exist_ok=True)
+    else:
+        short.masks()
+    write("calib/rig.json", rig)
+    print("\n".join(report["message"]), flush=True)
+
+
 def run():
     mode = os.environ.get("RUN_RIG", "verify")
+    if mode == "calibrate":
+        return self_calibrate()
     saved = read(HOME / "calib/rig.json")
     old = saved["cameras"]
     meta = read("data/drive/meta.json")
