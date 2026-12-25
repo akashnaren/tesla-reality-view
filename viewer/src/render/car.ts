@@ -264,6 +264,8 @@ export class Car {
         else if (mat.name === "Indicator_R") lamp(this.indR, 0xff8a10);
       });
     });
+    // on a night recording the level never changes, so a fill applied before the model arrived has to be redone
+    this.fillNight = -1;
   }
 
   update(st: DriveState, night: number, dt: number) {
