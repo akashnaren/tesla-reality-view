@@ -7,6 +7,7 @@ import cv2 as cv
 import numpy as np
 from pipeline.common.rig import load_rig, Trajectory, frame_table
 from pipeline.road.geometry import ground_to_pixels
+from pipeline.common.holdout import held
 
 cv.setNumThreads(1)
 RS = Path(os.environ.get("RS", ".")).resolve()
@@ -38,6 +39,8 @@ def schedule():
         ):
             keys.append(i)
     ix = np.array(keys)
+    # A packet takes the nearest frame of every camera, so and the ground builder may step back 0.055 s to a masked one.
+    ix = ix[~held(t[ix], margin=0.11)]
     ns = []
     tc = []
     last = np.full(len(ix), -1.0)

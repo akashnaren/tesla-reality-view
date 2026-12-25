@@ -23,6 +23,7 @@ W = Path(os.getenv("GT_WORK", "work/groundtex"))
 OUT = Path(os.getenv("GT_OUT", "scene/stitched-opt-v4/ground"))
 ROAD = Path("scene/road-stitched-v2")
 from pipeline.common.cams import CAMS
+from pipeline.common.holdout import held
 cv.setNumThreads(1)
 
 
@@ -70,7 +71,7 @@ def schedule(t0, t1):
         pool = {}
         for e in table(cam):
             n, t = e["n"], e["t"]
-            if not t0 <= t <= t1 or n in hold or n % 29 == 7:
+            if not t0 <= t <= t1 or n in hold or n % 29 == 7 or held(t):
                 continue
             s = np.interp(t, tr.t, arc)
             k = int(s / ds)
