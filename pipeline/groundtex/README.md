@@ -26,19 +26,22 @@ export PYTHONPATH="$PWD/envs/stitch/lib/python3.12/site-packages"
 
 This is POSIX shell syntax. The optional `prepare` driver starts the whole-drive fit while the base pass is still building; it reuses the early candidate's local warp, and recomputes its colours from the native frames. It expects that early candidate under `work/groundtex-candidate/{ground,state}`. Use the direct `refine` invocation above for a fresh standalone run.
 
-### Night flat field (opt-in)
+### Night flat field
 
-`GT_FLATFIELD=1` evens out the light in the photographs before the first interval is stitched. The fit ([flatfield.py](flatfield.py)) only compares different looks at the same road cell, so paint cancels out, and solves two things together:
+Preview drives turn the flat field on automatically when sampled front frames are dark (median gray below 78). Daytime drives leave it off. `GT_FLATFIELD=1` or `GT_FLATFIELD=0` still overrides that choice. The fit ([flatfield.py](flatfield.py)) only compares different looks at the same road cell, so paint cancels out, and solves two things together:
 
 - One gain field per camera, in image coordinates: headlamp and tail-lamp falloff, vignetting, and the exposure and white-balance offset between the four cameras. Its rows are denser at the bottom, where the light drops steeply next to the bumper.
 - Five smooth brightness terms per photograph, held near zero. The lamp pattern is weaker under street lighting.
 
 Overlaps cannot tell a pattern fixed in the world from the road's own colour. On a straight road, sideways lamp falloff looks exactly like a darker lane. So `restrain` limits the result: wherever the correction would raise the contrast between the driven lane and the road beside it above what the photographs show, the photographs win. The limit varies smoothly along the road and is the same for every photograph, so it adds no seams or bands. It is applied when tiles are exported.
 
-Source selection then prefers a lit look at a cell over an amplified dark one. The front camera's mean exposure and colour are the reference. It needs road masks on the scheduled frames and writes `flatfield.npz` and `flatfield.json` into `GT_WORK`, which must be fresh. Without the variable the output is unchanged.
+Source selection then prefers a lit look at a cell over an amplified dark one. The front camera's mean exposure and colour are the reference. It needs road masks on the scheduled frames and writes `flatfield.npz` and `flatfield.json` into `GT_WORK`, which must be fresh. Daytime preview drives leave the photographs unchanged unless `GT_FLATFIELD=1` is set.
 
 ```sh
+.venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
+# force the correction on a bright drive, or off at night:
 GT_FLATFIELD=1 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
+GT_FLATFIELD=0 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
 ```
 
 The viewer already adds its own headlamp pools in night mode, so the atlas does not need the recorded ones.
@@ -56,7 +59,7 @@ It renders four fisheye cameras over a known road, runs this stage with the vari
 ### What is sampled
 
 1. Select physically distinct exposures from *all* native frame times: one front view per 1.5 m of travel and one per 3.5 m for each other lens. Prefer a frame with actual semantic and mover masks when available. Omit the stitch physical holdout and reserve every 29th frame (index modulo 29 = 7). Use the row-timed camera-to-ground map, calibrated vignette/exposure, Jacobian resolution in its worst direction, actual image detail, range and mask margin. No assumed shutter speed, blur inversion or sharpening filter.
-2. Register overlaps on a 4 cm working grid using forward/backward tracked photographic corners and robust 2D similarities. Solve binary graph cuts at 8 cm, penalizing cuts through high gradients or disagreement. With insufficient constraints keep the nominal mapping rather than estimating an unconstrained transform. There is **one source index per cell**, not six blended cameras.
+2. Register overlaps on a 4 cm working grid using forward/backward tracked photographic corners and robust 2D similarities. Solve binary graph cuts at 8 cm, penalizing cuts through high gradients, disagreement, and lane paint. A same-camera fallback is kept only when the shift stays under 24 cm; near-cap 30–39 cm repeater shifts are rejected. Export feathers the low-frequency colour across strip cuts and leaves lane paint with its owner. There is **one source index per cell** before that narrow export blend.
 3. Refine against a low-frequency geometry witness made from the existing verified ground splats. The original v4 ground provides the witness where available; elsewhere use stitched ground v2. High-pass patch correlation provides bounded displacements on a 32 cm smooth control lattice. A stripe with an ambiguous tangent constrains only the normal direction. Assign a whole connected marking and its pavement margin to one observed exposure wherever one can see it all. No splat colour is copied into the texture.
 4. Estimate broad illumination residuals using neutral, flat, measured pixels across overlaps, with higher weight for good front observations. These gains are smooth in metres: they correct exposure/chroma, never blend detailed images. Per-frame residual similarities, robust registration errors and the local displacement/gain field are retained in `$GT_WORK/observations.json` and `$GT_WORK/fields/` (world origin XY, ENU warp in metres and BGR channel gain, 0.32 m pitch, axes south→north / west→east). These are ground mapping residuals, not an independently identified physical suspension or clock error.
 5. Intersect rig validity, sky, dynamic instance and available mover-removal masks with semantic road or independent appearance support on the fitted road surface. The quality pass also requires nearby measured ground geometry. Recover a hole only from a surviving real photograph. The alpha rim is a signed-distance taper on support, not fabricated pavement. Texture each tile directly from native JPEG samples and export the shared height grid. The 4 cm ownership grid is never upsampled as the road's RGB.

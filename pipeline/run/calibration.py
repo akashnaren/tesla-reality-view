@@ -298,6 +298,45 @@ def rig_hash():
     return hashlib.sha256((HOME / "calib/rig.json").read_bytes()).hexdigest()
 
 
+def fresh_bundle():
+    """True when the installed rig was solved from a drive, not the reference bundle."""
+    stored = HOME / "calib/rig.json"
+    if not stored.is_file():
+        return False
+    digest = rig_hash()
+    origin = HOME / "calib/origin.json"
+    if origin.is_file():
+        doc = read(origin)
+        if doc.get("source") == "fresh" and doc.get("rig_sha256") == digest:
+            return True
+    receipt = W / "verification.json"
+    local = Path("calib/rig.json")
+    if receipt.is_file() and local.is_file():
+        doc = read(receipt)
+        if doc.get("mode") == "fresh" or doc.get("selected") == "fresh":
+            return hashlib.sha256(local.read_bytes()).hexdigest() == digest
+    return False
+
+
+def keep_fresh_bundle(saved):
+    """Reuse a drive-local solve without the stored-bundle empirical gate."""
+    masks = HOME / "calib/masks"
+    if not masks.is_dir():
+        raise FileNotFoundError(masks)
+    W.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(masks, "calib/masks", dirs_exist_ok=True)
+    write(
+        W / "verification.json",
+        dict(
+            mode="fresh",
+            selected="fresh",
+            warnings=["drive-local rig retained; stored-bundle baseline does not apply"],
+        ),
+    )
+    write("calib/rig.json", saved)
+    print("selected fresh", flush=True)
+
+
 def baseline():
     from drive import heavy
     from transactions import atomic_json, identity, lock
@@ -456,7 +495,7 @@ def target_map():
     return [{c: {} for c in CAMS} for _ in range(2)]
 
 
-def fresh():
+def solve_fresh():
     """Solve a drive-local rig when the installation has no stored bundle."""
     W.mkdir(parents=True, exist_ok=True)
     binlink(HOME / "work/calib/build/rig_ba", W / "build/rig_ba")
@@ -479,6 +518,13 @@ def fresh():
     shutil.copy2("calib/rig.json", dest / "rig.json")
     shutil.copytree("calib/masks", dest / "masks", dirs_exist_ok=True)
     write(
+        dest / "origin.json",
+        dict(
+            source="fresh",
+            rig_sha256=hashlib.sha256((dest / "rig.json").read_bytes()).hexdigest(),
+        ),
+    )
+    write(
         W / "verification.json",
         dict(mode="fresh", selected="fresh", warnings=["no stored rig; solved from this drive"]),
     )
@@ -489,7 +535,7 @@ def run():
     mode = os.environ.get("RUN_RIG", "verify")
     stored = HOME / "calib/rig.json"
     if not stored.is_file():
-        fresh()
+        solve_fresh()
         return
     saved = read(stored)
     old = saved["cameras"]
@@ -505,6 +551,12 @@ def run():
     if mode != "stored":
         base = read(BASELINE)
         if base["rig_sha256"] != rig_hash():
+            # A clean clone writes the drive-local solve into calib/. Default
+            # --rig verify must keep that bundle instead of demanding the
+            # reference-car baseline hash.
+            if fresh_bundle():
+                keep_fresh_bundle(saved)
+                return
             raise ValueError(
                 "empirical baseline belongs to a different stored bundle; rebuild baseline"
             )
@@ -544,9 +596,9 @@ def run():
             else:
                 try:
                     fit = candidate(old, train)
-                    fresh = target_map()
-                    q = check(fit, hh, fresh)
-                    ok, scores = paired(held, fresh, old)
+                    fresh_targets = target_map()
+                    q = check(fit, hh, fresh_targets)
+                    ok, scores = paired(held, fresh_targets, old)
                     report.update(refit_measurements=q, paired_scores=scores)
                     if ok and not gross(q, base, fit):
                         saved = dict(saved, cameras=fit)
