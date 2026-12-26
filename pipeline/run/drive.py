@@ -556,8 +556,12 @@ def run(a):
                     sig(mask_path) if mask_path.exists() else {"missing": True}
                 )
                 inputs["rig_mode"] = a.rig
-                if a.rig != "stored":
-                    inputs["rig_ba"] = sig(HOME / "work/calib/build/rig_ba")
+                # Fresh solves have no stored bundle yet. Hash the verify inputs
+                # only when a stored rig is present, so a clean clone can reach
+                # calibration instead of aborting on missing install files.
+                if a.rig != "stored" and rig_path.is_file():
+                    ba = HOME / "work/calib/build/rig_ba"
+                    inputs["rig_ba"] = sig(ba) if ba.is_file() else {"missing": True}
                     inputs["gross_baseline_sha256"] = hashlib.sha256(
                         (HERE / "rig-baseline.json").read_bytes()
                     ).hexdigest()

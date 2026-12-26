@@ -47,6 +47,15 @@ class FreshCalibrationName(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
         self.assertIn("solve_fresh", called)
+        self.assertIn("fresh_bundle", called)
+        self.assertIn("keep_fresh_bundle", called)
+
+    def test_drive_hashes_missing_masks_without_aborting(self):
+        source = Path(__file__).resolve().parents[1] / "run" / "drive.py"
+        text = source.read_text()
+        self.assertIn('{"missing": True}', text)
+        self.assertIn("calib/masks", text)
+        self.assertIn("rig_path.is_file()", text)
 
 
 class NightFlatfieldGate(unittest.TestCase):
