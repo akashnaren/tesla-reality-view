@@ -848,70 +848,6 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
     return True
 
 
-def lock_paint_owners(ids, rgb, q=None):
-    """Give each connected paint marking a single owner so seams cannot stair-step it."""
-    gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY) if rgb.ndim == 3 else rgb
-    core = gray > 118
-    paint = cv.morphologyEx(core.astype("B"), cv.MORPH_CLOSE, np.ones((3, 3), "B"))
-    paint = cv.dilate(paint, np.ones((3, 3), "B")) > 0
-    count, labels, stats, _ = cv.connectedComponentsWithStats(paint.astype("B"), 8)
-    out = ids.copy()
-    for i in range(1, count):
-        if stats[i, 4] < 8:
-            continue
-        mask = labels == i
-        owners = ids[mask]
-        owners = owners[owners > 0]
-        if owners.size == 0:
-            continue
-        values, counts = np.unique(owners, return_counts=True)
-        if q is None or len(values) == 1:
-            best = values[int(np.argmax(counts))]
-        else:
-            scores = []
-            for value, n in zip(values, counts):
-                if n < 0.25 * counts.max():
-                    scores.append(-1.0)
-                    continue
-                scores.append(float(q[mask & (ids == value)].mean()) + 0.01 * n)
-            best = values[int(np.argmax(scores))]
-        # Keep the marking on one owner, but do not hand paint to a strip that
-        # barely touches it: that is what punched dark gaps through lane lines.
-        if counts.max() < 0.45 * mask.sum():
-            continue
-        # Move the marking itself. Leave the asphalt beside it on the seam cut,
-        # otherwise a brightness step opens along the lane line.
-        out[mask & core] = best
-    return out
-
-
-def keep_painted_cells(ids, prev_id, prev_rgb, new_id, new_rgb, prev_q=None):
-    """Keep one lane line: restore paint the new camera lost, and drop its offset copy."""
-    prev_gray = cv.cvtColor(prev_rgb, cv.COLOR_BGR2GRAY) if prev_rgb.ndim == 3 else prev_rgb
-    new_gray = cv.cvtColor(new_rgb, cv.COLOR_BGR2GRAY) if new_rgb.ndim == 3 else new_rgb
-    out = ids.copy()
-    prev_paint = prev_gray > 118
-    new_paint = new_gray > 118
-    covered = np.ones(out.shape, bool) if prev_q is None else prev_q > 0
-    lost = (out == new_id) & (prev_id > 0) & prev_paint & ~new_paint & covered
-    out[lost] = prev_id[lost]
-    # A shifted second look at the same marking otherwise draws a parallel ghost.
-    near = cv.dilate(prev_paint.astype("B"), np.ones((5, 5), "B")) > 0
-    ghost = (out == new_id) & new_paint & ~prev_paint & near & (prev_id > 0) & covered
-    out[ghost] = prev_id[ghost]
-    return out
-
-
-def cover_paint_lock(locked, current, prev_id, new_id, new_q):
-    """Drop paint-lock reassignments the winning camera did not photograph."""
-    out = locked.copy()
-    uncovered = (out == new_id) & (new_q <= 0)
-    out[uncovered] = current[uncovered]
-    give_back = (out != current) & (out != new_id) & (out != prev_id)
-    out[give_back] = current[give_back]
-    return out
-
-
 def feather_strip(rgb, labels, other, radius=6):
     """Multi-band blend across ownership cuts. Paint stays with its owner."""
     seam = np.zeros(labels.shape, bool)
@@ -1091,39 +1027,11 @@ def integrate(canvas, obs, r, chunk):
     existing = old["ok"].astype(bool)
     sel &= sok | ~existing
     old["ok"][agreement] = 1
-    prev_id = old["id"].copy()
-    prev_rgb = old["rgb"].copy()
-    prev_q = old["q"].copy()
-    prev_reg = old_reg.copy()
     old["id"][sel] = len(obs) + 1
     old["rgb"][sel] = rgb[sel]
     old["q"][sel] = q[sel]
     old["ok"][sel] = sok[sel]
     old_reg[sel] = rgb_reg[sel]
-    kept = keep_painted_cells(old["id"], prev_id, prev_rgb, len(obs) + 1, rgb, prev_q)
-    restore = kept != old["id"]
-    old["id"] = kept
-    old["rgb"][restore] = prev_rgb[restore]
-    old["q"][restore] = prev_q[restore]
-    old_reg[restore] = prev_reg[restore]
-    locked = cover_paint_lock(
-        lock_paint_owners(old["id"], old["rgb"], old["q"].astype("f")),
-        old["id"],
-        prev_id,
-        len(obs) + 1,
-        q,
-    )
-    locked = keep_painted_cells(locked, prev_id, prev_rgb, len(obs) + 1, rgb, prev_q)
-    new_id = len(obs) + 1
-    take_new = (locked == new_id) & (q > 0)
-    keep_old = (locked == prev_id) & (prev_id > 0)
-    old["id"] = locked
-    old["rgb"][keep_old] = prev_rgb[keep_old]
-    old["rgb"][take_new] = rgb[take_new]
-    old["q"][keep_old] = prev_q[keep_old]
-    old["q"][take_new] = q[take_new]
-    old_reg[keep_old] = prev_reg[keep_old]
-    old_reg[take_new] = rgb_reg[take_new]
     canvas.put(box, old)
     REG.put(box, old_reg, old["id"])
     obs.append(r)

@@ -136,45 +136,6 @@ class FallbackShiftGate(unittest.TestCase):
 
 
 class PaintAndFeather(unittest.TestCase):
-    def test_paint_component_keeps_one_owner(self):
-        ids = np.ones((24, 24), np.int32)
-        ids[:, 12:] = 2
-        rgb = np.full((24, 24, 3), 40, np.uint8)
-        rgb[10:14, :] = 210
-        q = np.ones((24, 24), np.float32)
-        q[:, 12:] = 1.4
-        locked = atlas.lock_paint_owners(ids, rgb, q)
-        paint = locked[10:14, 2:22]
-        self.assertEqual(len(np.unique(paint)), 1)
-        # Asphalt beside the marking keeps the seam owner.
-        self.assertEqual(int(locked[8, 4]), 1)
-        self.assertEqual(int(locked[8, 20]), 2)
-
-    def test_painted_cell_stays_with_the_camera_that_shows_paint(self):
-        ids = np.full((6, 6), 2, np.int32)
-        prev_id = np.ones((6, 6), np.int32)
-        prev_rgb = np.full((6, 6, 3), 40, np.uint8)
-        prev_rgb[2:4, :] = 210
-        new_rgb = np.full((6, 6, 3), 40, np.uint8)
-        kept = atlas.keep_painted_cells(ids, prev_id, prev_rgb, 2, new_rgb)
-        self.assertTrue(np.all(kept[2:4, :] == 1))
-        self.assertTrue(np.all(kept[0, :] == 2))
-        shifted = np.full((6, 6, 3), 40, np.uint8)
-        shifted[4:6, :] = 210
-        ghost_ids = np.full((6, 6), 2, np.int32)
-        kept = atlas.keep_painted_cells(ghost_ids, prev_id, prev_rgb, 2, shifted)
-        self.assertTrue(np.all(kept[4:6, :] == 1))
-
-    def test_paint_lock_does_not_take_uncovered_cells(self):
-        current = np.ones((8, 8), np.int32)
-        locked = np.full((8, 8), 2, np.int32)
-        prev = np.ones((8, 8), np.int32)
-        q = np.ones((8, 8), np.float32)
-        q[:, 4:] = 0
-        covered = atlas.cover_paint_lock(locked, current, prev, 2, q)
-        self.assertTrue(np.all(covered[:, :4] == 2))
-        self.assertTrue(np.all(covered[:, 4:] == 1))
-
     def test_feather_reduces_strip_step_without_moving_paint(self):
         rgb = np.full((32, 48, 3), 50, np.uint8)
         rgb[:, 24:] = 90
