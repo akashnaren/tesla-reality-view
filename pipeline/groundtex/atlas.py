@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2 as cv
 import numpy as np
 from PIL import Image
+from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import maximum_flow, breadth_first_order
@@ -15,6 +16,7 @@ from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
 from pipeline.groundtex import flatfield
+from pipeline.groundtex.night import flatfield_enabled
 
 C = 0.04
 N = 256
@@ -23,6 +25,8 @@ G = 8
 W = Path(os.getenv("GT_WORK", "work/groundtex"))
 OUT = Path(os.getenv("GT_OUT", "scene/stitched-opt-v4/ground"))
 ROAD = Path("scene/road-stitched-v2")
+if os.getenv("GT_FLATFIELD") not in ("0", "1"):
+    os.environ["GT_FLATFIELD"] = "1" if flatfield_enabled() else "0"
 FLAT = os.getenv("GT_FLATFIELD") == "1"
 FLAT_PITCH = 0.20
 from pipeline.common.cams import CAMS
@@ -130,6 +134,31 @@ class Canvas:
             if not np.array_equal(self.tiles[k][s], a[b]):
                 self.tiles[k][s] = a[b]
                 self.dirty.add(k)
+
+
+class RgbCanvas:
+    """Uncorrected strip colours used only for overlap registration."""
+
+    def __init__(self):
+        self.tiles = {}
+
+    def get(self, box):
+        a = np.zeros((box[3], box[2], 3), np.uint8)
+        for k, s, b in slices(box):
+            if k in self.tiles:
+                a[b] = self.tiles[k][s]
+        return a
+
+    def put(self, box, rgb, ids):
+        for k, s, b in slices(box):
+            if not ids[b].any():
+                continue
+            if k not in self.tiles:
+                self.tiles[k] = np.zeros((N, N, 3), np.uint8)
+            self.tiles[k][s] = rgb[b]
+
+
+REG = RgbCanvas()
 
 
 @lru_cache(1)
@@ -402,6 +431,9 @@ def coarse(r):
     # Seam cuts and strip gains are chosen on the canvas. Export later resamples
     # with the night flat field, so the canvas has to use that same correction.
     bgr = photo(r, uv, True, lighting=FLAT)
+    # Keep an uncorrected copy for LK/phase: flattening lamp falloff before
+    # registration moved held-out front paint in the previous night pass.
+    bgr_reg = photo(r, uv, True, lighting=False) if FLAT else bgr
     valid = cam.mask_at(uv)
     n = r["n"]
     sem = np.zeros((h, w), "B")
@@ -468,7 +500,7 @@ def coarse(r):
     if dark is not None:
         q = q * np.exp(-np.maximum(dark.mean(1), 0)).reshape(q.shape)
     q = np.where(valid, q, 0).astype("f")
-    return box, bgr, q, sem
+    return box, bgr, q, sem, bgr_reg
 
 
 def flat_samples(r):
@@ -729,8 +761,9 @@ def seam(rgb, old, q, oq):
             cv.morphologyEx(gray(b), cv.MORPH_GRADIENT, np.ones((3, 3), "B")),
         )
         diff = np.mean(abs(a - b), 2)
-        paint = np.maximum(gray(a), gray(b)) > 132
-        penalty = 25 + 2.2 * g + 4.5 * diff + 16 * paint
+        paint = np.maximum(gray(a), gray(b)) > 118
+        paint = cv.dilate(paint.astype("B"), np.ones((3, 3), "B")) > 0
+        penalty = 25 + 2.2 * g + 4.5 * diff + 42 * paint
         ids = np.arange(n)
         unary = 55 * np.log(ratio[yy, xx])
         src = np.maximum(0, unary)
@@ -769,13 +802,180 @@ def seam(rgb, old, q, oq):
     ) & (q > 0)
 
 
+FALLBACK_MAX_PX = 3.5  # 14 cm on the 4 cm canvas; the LK cap of 10 px is 40 cm.
+
+
+def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mask=None):
+    """Keep a same-camera fallback only when the shift is small and paint-consistent."""
+    if stats.get("matches", 0) < 5:
+        return False
+    w, h = box_wh
+    pivot = np.array([w / 2.0, h / 2.0], np.float32)
+    shift = A[:, :2] @ pivot + A[:, 2] - pivot
+    if float(np.linalg.norm(shift)) > FALLBACK_MAX_PX:
+        return False
+    if float(stats.get("after_cm", 0.0)) > 8.0:
+        return False
+    if (
+        front_rgb is not None
+        and warped_rgb is not None
+        and front_mask is not None
+        and np.any(front_mask)
+    ):
+        err = np.median(
+            np.abs(
+                warped_rgb[front_mask].astype(np.int16)
+                - front_rgb[front_mask].astype(np.int16)
+            )
+        )
+        if err > 18:
+            return False
+        front_gray = (
+            cv.cvtColor(front_rgb, cv.COLOR_BGR2GRAY) if front_rgb.ndim == 3 else front_rgb
+        )
+        warp_gray = (
+            cv.cvtColor(warped_rgb, cv.COLOR_BGR2GRAY)
+            if warped_rgb.ndim == 3
+            else warped_rgb
+        )
+        front_paint = front_mask & (front_gray > 140)
+        warp_paint = front_mask & (warp_gray > 140)
+        if front_paint.sum() >= 8 and warp_paint.sum() >= 8:
+            fy, fx = np.nonzero(front_paint)
+            wy, wx = np.nonzero(warp_paint)
+            if float(np.hypot(fx.mean() - wx.mean(), fy.mean() - wy.mean())) > 1.25:
+                return False
+    return True
+
+
+def lock_paint_owners(ids, rgb, q=None):
+    """Give each connected paint marking a single owner so seams cannot stair-step it."""
+    gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY) if rgb.ndim == 3 else rgb
+    paint = gray > 118
+    paint = cv.morphologyEx(paint.astype("B"), cv.MORPH_CLOSE, np.ones((3, 3), "B"))
+    paint = cv.dilate(paint, np.ones((3, 3), "B")) > 0
+    count, labels, stats, _ = cv.connectedComponentsWithStats(paint.astype("B"), 8)
+    out = ids.copy()
+    for i in range(1, count):
+        if stats[i, 4] < 8:
+            continue
+        mask = labels == i
+        owners = ids[mask]
+        owners = owners[owners > 0]
+        if owners.size == 0:
+            continue
+        values, counts = np.unique(owners, return_counts=True)
+        if q is None or len(values) == 1:
+            best = values[int(np.argmax(counts))]
+        else:
+            scores = []
+            for value, n in zip(values, counts):
+                if n < 0.25 * counts.max():
+                    scores.append(-1.0)
+                    continue
+                scores.append(float(q[mask & (ids == value)].mean()) + 0.01 * n)
+            best = values[int(np.argmax(scores))]
+        out[mask] = best
+    return out
+
+
+def feather_strip(rgb, labels, other, radius=6):
+    """Multi-band blend across ownership cuts. Paint stays with its owner."""
+    seam = np.zeros(labels.shape, bool)
+    seam[:, 1:] |= labels[:, 1:] != labels[:, :-1]
+    seam[1:, :] |= labels[1:, :] != labels[:-1, :]
+    if not seam.any():
+        return rgb
+    dist = cv.distanceTransform((~seam).astype(np.uint8), cv.DIST_L2, 5)
+    weight = np.clip(1.0 - dist / float(radius), 0, 1) * 0.5
+    gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
+    paint = gray > 140
+    weight[paint] = 0
+    low_a = cv.GaussianBlur(rgb, (0, 0), 2.0).astype(np.float32)
+    low_b = cv.GaussianBlur(other, (0, 0), 2.0).astype(np.float32)
+    high = rgb.astype(np.float32) - low_a
+    mix_low = low_a * (1.0 - weight[..., None]) + low_b * weight[..., None]
+    weight_hi = np.clip(1.0 - dist / max(radius * 0.45, 1.0), 0, 1) * 0.35
+    weight_hi[paint] = 0
+    mix_high = high * (1.0 - weight_hi[..., None]) + (
+        other.astype(np.float32) - low_b
+    ) * weight_hi[..., None]
+    return np.clip(mix_low + mix_high + 0.5, 0, 255).astype(np.uint8)
+
+
+def along_track_gain(lum, smooth=2.0):
+    """Bounded, smooth gain that pulls along-track asphalt toward a slow trend."""
+    lum = np.asarray(lum, np.float32)
+    target = gaussian_filter1d(lum, smooth, mode="nearest")
+    gain = np.clip(target / np.maximum(lum, 1.0), 0.90, 1.10)
+    gain = gaussian_filter1d(gain, max(smooth * 0.5, 0.8), mode="nearest")
+    return np.clip(gain, 0.90, 1.10).astype(np.float32)
+
+
+TRACK_GAIN = None
+
+
+def fit_track_gain(canvas):
+    """Along-track asphalt gain, sampled later by export tiles."""
+    if driven_line() is None:
+        return None
+    alongs, lums = [], []
+    for (i, j), tile in canvas.tiles.items():
+        ok = (tile["ok"] > 0) & (tile["id"] > 0)
+        if not ok.any():
+            continue
+        yy, xx = np.nonzero(ok)
+        xy = np.stack([(i * N + xx + 0.5) * C, (j * N + yy + 0.5) * C], -1)
+        along, side = road_position(xy)
+        lum = cv.cvtColor(tile["rgb"], cv.COLOR_BGR2GRAY).astype("f")[ok]
+        near = np.abs(side) < 2.8
+        if near.any():
+            alongs.append(along[near])
+            lums.append(lum[near])
+    if not alongs:
+        return None
+    along = np.concatenate(alongs)
+    lum = np.concatenate(lums)
+    step = 0.4
+    origin_s = float(np.min(along))
+    bins = np.floor((along - origin_s) / step).astype(int)
+    nbin = int(bins.max()) + 1
+    profile = np.full(nbin, np.nan, np.float32)
+    for b in range(nbin):
+        sel = bins == b
+        if sel.sum() >= 8:
+            profile[b] = np.median(lum[sel])
+    known = np.isfinite(profile)
+    if known.sum() < 4:
+        return None
+    filled = profile.copy()
+    filled[~known] = np.interp(np.flatnonzero(~known), np.flatnonzero(known), profile[known])
+    gain = along_track_gain(filled, smooth=6.0)
+
+    def sample(origin, size, cell):
+        yy, xx = np.mgrid[0:size, 0:size]
+        xy = origin + (np.stack((xx, yy), -1) + 0.5) * cell
+        s, _ = road_position(xy)
+        idx = np.clip((s - origin_s) / step, 0, len(gain) - 1.001)
+        i0 = idx.astype(int)
+        f = (idx - i0).astype(np.float32)
+        return gain[i0] * (1.0 - f) + gain[np.minimum(i0 + 1, len(gain) - 1)] * f
+
+    return sample
+
+
 def integrate(canvas, obs, r, chunk):
-    box, rgb, q, sem = chunk
+    box, rgb, q, sem, rgb_reg = chunk
     x, y, w, h = box
     old = canvas.get(box)
+    old_reg = REG.get(box)
+    if not old_reg.any():
+        old_reg = old["rgb"]
     oq = old["q"].astype("f")
     ov = (oq > 0) & (q > 0)
-    A, stats = registration(old["rgb"], rgb, ov, r["cam"])
+    # Register on the uncorrected photographs. Flat-field colours stay on the
+    # canvas for seam cuts; using them for LK moved held-out front paint.
+    A, stats = registration(old_reg, rgb_reg, ov, r["cam"])
     # A mixed canvas often already holds another camera, so rear/side LK fails even
     # when the same lens's previous strip still matches. Lock to that strip instead.
     if (
@@ -783,9 +983,9 @@ def integrate(canvas, obs, r, chunk):
         and stats.get("matches", 0) < 5
         and r["cam"] in PREV
     ):
-        prev_box, prev_rgb, prev_q = PREV[r["cam"]]
+        prev_box, prev_rgb, prev_q, prev_reg = PREV[r["cam"]]
         old_s, rgb_s, ov_s, origin = place_overlap(
-            prev_box, prev_rgb, prev_q, box, rgb, q
+            prev_box, prev_reg, prev_q, box, rgb_reg, q
         )
         A2, stats2 = registration(old_s, rgb_s, ov_s, r["cam"])
         if stats2.get("matches", 0) >= 5:
@@ -793,10 +993,28 @@ def integrate(canvas, obs, r, chunk):
             # a small rotation is re-expressed about the current box origin.
             origin = np.array(origin, float)
             R = A2[:, :2]
-            A = A2.copy()
-            A[:, 2] = R @ origin + A2[:, 2] - origin
-            stats = stats2
-            stats["fallback"] = "same-camera"
+            candidate = A2.copy()
+            candidate[:, 2] = R @ origin + A2[:, 2] - origin
+            stats2 = dict(stats2)
+            stats2["fallback"] = "same-camera"
+            front_ids = [i + 1 for i, row in enumerate(obs) if row["cam"] == "front"]
+            front_mask = ov & np.isin(old["id"], front_ids) if front_ids else None
+            warped = cv.warpAffine(
+                rgb, candidate, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP
+            )
+            if accept_fallback(
+                candidate,
+                stats2,
+                (w, h),
+                front_rgb=old["rgb"] if front_mask is not None else None,
+                warped_rgb=warped if front_mask is not None else None,
+                front_mask=front_mask,
+            ):
+                A = candidate
+                stats = stats2
+            else:
+                stats = dict(stats)
+                stats["fallback_rejected"] = True
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -806,9 +1024,10 @@ def integrate(canvas, obs, r, chunk):
         im, A, (w, h), flags=flag | cv.WARP_INVERSE_MAP
     )
     rgb = warp(rgb, cv.INTER_LINEAR)
+    rgb_reg = warp(rgb_reg, cv.INTER_LINEAR)
     q = warp(q, cv.INTER_NEAREST)
     sem = warp(sem, cv.INTER_NEAREST)
-    PREV[r["cam"]] = (box, rgb.copy(), q.copy())
+    PREV[r["cam"]] = (box, rgb.copy(), q.copy(), rgb_reg.copy())
     ov = (oq > 0) & (q > 0)
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
     night = float(np.median(gray[ov])) < 78 if ov.any() else False
@@ -837,11 +1056,26 @@ def integrate(canvas, obs, r, chunk):
     existing = old["ok"].astype(bool)
     sel &= sok | ~existing
     old["ok"][agreement] = 1
+    prev_id = old["id"].copy()
+    prev_rgb = old["rgb"].copy()
+    prev_q = old["q"].copy()
+    prev_reg = old_reg.copy()
     old["id"][sel] = len(obs) + 1
     old["rgb"][sel] = rgb[sel]
     old["q"][sel] = q[sel]
     old["ok"][sel] = sok[sel]
+    locked = lock_paint_owners(old["id"], old["rgb"], old["q"].astype("f"))
+    new_id = len(obs) + 1
+    take_new = locked == new_id
+    keep_old = (locked != new_id) & (prev_id > 0)
+    old["id"] = locked
+    old["rgb"][keep_old] = prev_rgb[keep_old]
+    old["rgb"][take_new] = rgb[take_new]
+    old["q"][keep_old] = prev_q[keep_old]
+    old_reg[keep_old] = prev_reg[keep_old]
+    old_reg[take_new] = rgb_reg[take_new]
     canvas.put(box, old)
+    REG.put(box, old_reg, old["id"])
     obs.append(r)
 
 
@@ -893,6 +1127,34 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         if guard is not None:
             accepted = guard(r, uv, ys - y, xs - x, k)
             out[ys[~accepted], xs[~accepted]] = 0
+    owners = [int(v) for v in np.unique(labels[alpha > 0]) if v]
+    if len(owners) > 1:
+        owner_rgb = {}
+        for oid in owners:
+            r = obs[oid - 1]
+            uv = uvgrid(r, origin, (size, size), cell, 4 if fine else 2)
+            rgb = photo(r, uv, False, lighting=True)
+            if "field" in r:
+                Y, X = np.mgrid[0:size, 0:size]
+                xy = origin + (np.stack((X, Y), -1) + 0.5) * cell
+                rgb = np.uint8(np.clip(rgb * localfield(r, xy, "gain") + 0.5, 0, 255))
+            owner_rgb[oid] = rgb[:, :, ::-1]
+        other = out[:, :, :3].copy()
+        nearest = labels.copy()
+        best = np.full(labels.shape, 1e6, np.float32)
+        for oid in owners:
+            dist = cv.distanceTransform((labels != oid).astype(np.uint8), cv.DIST_L2, 5)
+            take = (alpha > 0) & (labels != oid) & (dist < best)
+            best[take] = dist[take]
+            nearest[take] = oid
+        band = (alpha > 0) & (nearest != labels) & (best <= 10)
+        for oid in owners:
+            take = band & (nearest == oid)
+            other[take] = owner_rgb[oid][take]
+        out[:, :, :3] = feather_strip(out[:, :, :3], labels, other, radius=10)
+    if TRACK_GAIN is not None:
+        gain = TRACK_GAIN(origin, size, cell)
+        out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
     if grade is not None:
@@ -930,6 +1192,7 @@ def run(t0, t1, workers):
     manifest = {}
     phases = []
     PREV.clear()
+    REG.tiles.clear()
     if FLAT and not (W / "flatfield.npz").exists():
         if (W / "observations.json").exists():
             raise ValueError("GT_FLATFIELD=1 needs a fresh GT_WORK: this state was built without it")
@@ -967,6 +1230,8 @@ def run(t0, t1, workers):
         if k in canvas.tiles
     }
     print("export", len(dirty), flush=True)
+    global TRACK_GAIN
+    TRACK_GAIN = fit_track_gain(canvas)
     with ThreadPoolExecutor(workers) as ex:
         for item in ex.map(lambda k: export_tile(k, canvas, obs), sorted(dirty)):
             if item:

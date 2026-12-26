@@ -15,6 +15,9 @@ from raw import ingest, inventory, write
 HOME = Path(os.environ["RS_INSTALL"])
 ROOT = Path.cwd()
 PY = sys.executable
+if str(HOME) not in sys.path:
+    sys.path.insert(0, str(HOME))
+from pipeline.groundtex.night import apply_flatfield_env
 
 
 def read(p):
@@ -371,15 +374,14 @@ def reconstruct(stage):
         mod("road.scene", "live", "stitched")
     elif stage == "atlas":
         inv = read("inventory.json")
-        # Night lamp falloff is what draws the horizontal road bands. The flat
-        # field is fit from overlapping looks at the same asphalt, so lane paint
-        # stays a world feature rather than a camera pattern.
-        os.environ["GT_FLATFIELD"] = "1"
+        # Night lamp falloff is what draws the horizontal road bands. Auto-enable
+        # the flat field on night drives; GT_FLATFIELD=0/1 still wins.
+        apply_flatfield_env()
         env = dict(
             os.environ,
             STITCH_START=str(inv["window"][0]),
             STITCH_END=str(inv["window"][1]),
-            GT_FLATFIELD="1",
+            GT_FLATFIELD=os.environ["GT_FLATFIELD"],
         )
         command(
             PY, "-c", "from pipeline.stitch.v2data import schedule; schedule()", env=env

@@ -533,7 +533,6 @@ def run(a):
             GT_OUT="work/run/atlas",
             GROUND_VERSION="2",
             GROUND_THREADS="4",
-            GT_FLATFIELD="1",
         )
         upstream = raw
         legacy_upstream = raw
@@ -548,10 +547,14 @@ def run(a):
                 inputs["installed_rig"] = (
                     sig(rig_path) if rig_path.is_file() else {"missing": True}
                 )
-            if k == "atlas" and env.get("GT_FLATFIELD") == "1":
-                inputs["flatfield"] = True
+            if k == "atlas":
+                flag = env.get("GT_FLATFIELD")
+                inputs["flatfield"] = flag if flag in ("0", "1") else "auto"
             if k == "calibration":
-                inputs["installed_masks"] = sig(HOME / "calib/masks")
+                mask_path = HOME / "calib/masks"
+                inputs["installed_masks"] = (
+                    sig(mask_path) if mask_path.exists() else {"missing": True}
+                )
                 inputs["rig_mode"] = a.rig
                 if a.rig != "stored":
                     inputs["rig_ba"] = sig(HOME / "work/calib/build/rig_ba")

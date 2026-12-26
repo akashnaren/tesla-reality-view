@@ -456,7 +456,7 @@ def target_map():
     return [{c: {} for c in CAMS} for _ in range(2)]
 
 
-def fresh():
+def solve_fresh():
     """Solve a drive-local rig when the installation has no stored bundle."""
     W.mkdir(parents=True, exist_ok=True)
     binlink(HOME / "work/calib/build/rig_ba", W / "build/rig_ba")
@@ -489,7 +489,7 @@ def run():
     mode = os.environ.get("RUN_RIG", "verify")
     stored = HOME / "calib/rig.json"
     if not stored.is_file():
-        fresh()
+        solve_fresh()
         return
     saved = read(stored)
     old = saved["cameras"]
@@ -544,9 +544,9 @@ def run():
             else:
                 try:
                     fit = candidate(old, train)
-                    fresh = target_map()
-                    q = check(fit, hh, fresh)
-                    ok, scores = paired(held, fresh, old)
+                    fresh_targets = target_map()
+                    q = check(fit, hh, fresh_targets)
+                    ok, scores = paired(held, fresh_targets, old)
                     report.update(refit_measurements=q, paired_scores=scores)
                     if ok and not gross(q, base, fit):
                         saved = dict(saved, cameras=fit)
