@@ -159,6 +159,11 @@ class PaintAndFeather(unittest.TestCase):
         kept = atlas.keep_painted_cells(ids, prev_id, prev_rgb, 2, new_rgb)
         self.assertTrue(np.all(kept[2:4, :] == 1))
         self.assertTrue(np.all(kept[0, :] == 2))
+        shifted = np.full((6, 6, 3), 40, np.uint8)
+        shifted[4:6, :] = 210
+        ghost_ids = np.full((6, 6), 2, np.int32)
+        kept = atlas.keep_painted_cells(ghost_ids, prev_id, prev_rgb, 2, shifted)
+        self.assertTrue(np.all(kept[4:6, :] == 1))
 
     def test_paint_lock_does_not_take_uncovered_cells(self):
         current = np.ones((8, 8), np.int32)

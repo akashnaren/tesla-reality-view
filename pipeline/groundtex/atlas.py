@@ -885,13 +885,20 @@ def lock_paint_owners(ids, rgb, q=None):
     return out
 
 
-def keep_painted_cells(ids, prev_id, prev_rgb, new_id, new_rgb):
-    """Do not hand a painted cell to a camera that shows asphalt there."""
+def keep_painted_cells(ids, prev_id, prev_rgb, new_id, new_rgb, prev_q=None):
+    """Keep one lane line: restore paint the new camera lost, and drop its offset copy."""
     prev_gray = cv.cvtColor(prev_rgb, cv.COLOR_BGR2GRAY) if prev_rgb.ndim == 3 else prev_rgb
     new_gray = cv.cvtColor(new_rgb, cv.COLOR_BGR2GRAY) if new_rgb.ndim == 3 else new_rgb
     out = ids.copy()
-    lost = (out == new_id) & (prev_id > 0) & (prev_gray > 118) & (new_gray <= 118)
+    prev_paint = prev_gray > 118
+    new_paint = new_gray > 118
+    covered = np.ones(out.shape, bool) if prev_q is None else prev_q > 0
+    lost = (out == new_id) & (prev_id > 0) & prev_paint & ~new_paint & covered
     out[lost] = prev_id[lost]
+    # A shifted second look at the same marking otherwise draws a parallel ghost.
+    near = cv.dilate(prev_paint.astype("B"), np.ones((5, 5), "B")) > 0
+    ghost = (out == new_id) & new_paint & ~prev_paint & near & (prev_id > 0) & covered
+    out[ghost] = prev_id[ghost]
     return out
 
 
@@ -1093,7 +1100,7 @@ def integrate(canvas, obs, r, chunk):
     old["q"][sel] = q[sel]
     old["ok"][sel] = sok[sel]
     old_reg[sel] = rgb_reg[sel]
-    kept = keep_painted_cells(old["id"], prev_id, prev_rgb, len(obs) + 1, rgb)
+    kept = keep_painted_cells(old["id"], prev_id, prev_rgb, len(obs) + 1, rgb, prev_q)
     restore = kept != old["id"]
     old["id"] = kept
     old["rgb"][restore] = prev_rgb[restore]
@@ -1106,7 +1113,7 @@ def integrate(canvas, obs, r, chunk):
         len(obs) + 1,
         q,
     )
-    locked = keep_painted_cells(locked, prev_id, prev_rgb, len(obs) + 1, rgb)
+    locked = keep_painted_cells(locked, prev_id, prev_rgb, len(obs) + 1, rgb, prev_q)
     new_id = len(obs) + 1
     take_new = (locked == new_id) & (q > 0)
     keep_old = (locked == prev_id) & (prev_id > 0)
