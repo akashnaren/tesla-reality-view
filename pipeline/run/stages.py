@@ -158,6 +158,9 @@ def road():
         for i, c in enumerate(_CAMS):
             cam = load_rig()[c]
             vals = m[(m[:, 1] == i) & (m[:, 10] == 1)]
+            if not len(vals):
+                # Short night drives can leave a lens with no held-out patch.
+                vals = m[m[:, 1] == i]
             es = []
             for row in vals[:: max(1, len(vals) // 100)][:100]:
                 t = sc["tc"][int(row[0]), i]
