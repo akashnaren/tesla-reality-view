@@ -72,6 +72,12 @@ def measure(s):
     ]
     results = np.array(list(ThreadPoolExecutor(3).map(pair, pairs)))
     ok = (results[:, 3] > 0.29) & (results[:, 4] > 0.20) & (abs(results[:, 2]) < 0.35)
+    # Night rear footage is too dark for the daytime correlation gate. Keep a
+    # weaker but still peaked match so the rig height is not silently zero.
+    if ok.sum() < 8:
+        night = (results[:, 3] > 0.18) & (results[:, 4] > 0.10) & (abs(results[:, 2]) < 0.35)
+        if night.sum() >= 4:
+            ok = night
     vals = results[ok, 2]
     res = dict(
         height=float(np.median(vals)) if len(vals) else 0.0,

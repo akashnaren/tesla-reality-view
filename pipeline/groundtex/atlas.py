@@ -399,7 +399,9 @@ def coarse(r):
     cam = inputs()[1][c]
     origin = np.array([x, y]) * C
     uv = uvgrid(r, origin, (w, h), C, 4)
-    bgr = photo(r, uv, True)
+    # Seam cuts and strip gains are chosen on the canvas. Export later resamples
+    # with the night flat field, so the canvas has to use that same correction.
+    bgr = photo(r, uv, True, lighting=FLAT)
     valid = cam.mask_at(uv)
     n = r["n"]
     sem = np.zeros((h, w), "B")
@@ -447,6 +449,19 @@ def coarse(r):
     # Headlight cores and specular blowouts make poor atlas texels and float as
     # bright islands; keep them only when no cleaner look of the same cell exists.
     glare = np.clip((grey.astype("f") - 214.0) / 32.0, 0, 1)
+    if valid.any():
+        road = float(np.median(grey[valid]))
+        if road < 90:
+            # Night glare is often well below the daytime blowout gate, but still
+            # far brighter than the surrounding asphalt.
+            glare = np.maximum(
+                glare, np.clip((grey.astype("f") - (road + 48.0)) / 36.0, 0, 1)
+            )
+            glare = np.where(
+                cv.morphologyEx(grey, cv.MORPH_GRADIENT, np.ones((3, 3), "B")) < 16,
+                glare,
+                0,
+            )
     q = q * (1.0 - 0.84 * glare)
     # Unlit pixels, such as the strip behind the bumper's shadow, only hold amplified noise: prefer a lit look.
     dark = flatgain(c, n, (uv.reshape(-1, 2) / [cam.width, cam.height]).clip(0, 1)) if FLAT else None
@@ -526,7 +541,7 @@ def night_gray(im, mask):
     return g, False
 
 
-def phase_align(a, b, mask):
+def phase_align(a, b, mask, min_resp=0.16):
     """Translation of b relative to a on the overlap, in pixels."""
     sel = mask > 0
     if sel.sum() < 200:
@@ -537,23 +552,67 @@ def phase_align(a, b, mask):
     bb = np.where(sel, bb, float(bb[sel].mean()))
     win = cv.createHanningWindow((aa.shape[1], aa.shape[0]), cv.CV_32F)
     (dx, dy), resp = cv.phaseCorrelate(aa, bb, win)
-    if not np.isfinite([dx, dy, resp]).all() or resp < 0.16:
+    if not np.isfinite([dx, dy, resp]).all() or resp < min_resp:
         return None
     if np.hypot(dx, dy) > 10:
         return None
     return float(dx), float(dy), float(resp)
 
 
+def glare_mask(im):
+    """Smooth headlight cores. Lane paint is bright too, but it has a strong edge."""
+    gray = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
+    grad = cv.morphologyEx(gray, cv.MORPH_GRADIENT, np.ones((3, 3), "B"))
+    return (gray > 158) & (grad < 14)
+
+
+def gradient_image(gray):
+    gx = cv.Sobel(gray, cv.CV_32F, 1, 0, ksize=3)
+    gy = cv.Sobel(gray, cv.CV_32F, 0, 1, ksize=3)
+    mag = cv.magnitude(gx, gy)
+    peak = float(np.percentile(mag, 99)) if mag.size else 1.0
+    return np.uint8(np.clip(mag * (255.0 / max(peak, 1.0)), 0, 255))
+
+
+PREV = {}
+
+
+def place_overlap(box_a, rgb_a, q_a, box_b, rgb_b, q_b):
+    x0, y0, w0, h0 = box_a
+    x1, y1, w1, h1 = box_b
+    x, y = min(x0, x1), min(y0, y1)
+    width = max(x0 + w0, x1 + w1) - x
+    height = max(y0 + h0, y1 + h1) - y
+    old = np.zeros((height, width, 3), np.uint8)
+    rgb = np.zeros_like(old)
+    oq = np.zeros((height, width), np.float32)
+    q = np.zeros((height, width), np.float32)
+    old[y0 - y : y0 - y + h0, x0 - x : x0 - x + w0] = rgb_a
+    oq[y0 - y : y0 - y + h0, x0 - x : x0 - x + w0] = q_a
+    rgb[y1 - y : y1 - y + h1, x1 - x : x1 - x + w1] = rgb_b
+    q[y1 - y : y1 - y + h1, x1 - x : x1 - x + w1] = q_b
+    return old, rgb, (oq > 0) & (q > 0), (x1 - x, y1 - y)
+
+
 def registration(old, rgb, valid, cam="front"):
     # Track nominal-ground corners between the two ortho strips, with a backward check.
     h, w = valid.shape
     mask = cv.erode(valid.astype("B"), np.ones((11, 11), "B")) * 255
+    # Headlight pools move with the lamps, not the road. Drop them before LK/phase.
+    mask[glare_mask(old) | glare_mask(rgb)] = 0
     null = np.eye(2, 3, dtype="f")
     if (mask > 0).sum() < 160:
         return null, dict(matches=0)
     a, night_a = night_gray(old, mask)
     b, night_b = night_gray(rgb, mask)
     night = night_a or night_b
+    if cam != "front" and (mask > 0).any():
+        sel = mask > 0
+        matched = b.astype("f")
+        matched[sel] = (matched[sel] - matched[sel].mean()) * (
+            (a[sel].std() + 1e-3) / (b[sel].std() + 1e-3)
+        ) + a[sel].mean()
+        b = np.clip(matched, 0, 255).astype("u1")
     p = cv.goodFeaturesToTrack(
         a,
         280 if night else 190,
@@ -627,7 +686,10 @@ def registration(old, rgb, valid, cam="front"):
         return null, stats
     phase = phase_align(a, b, mask)
     if phase is None or phase[2] < 0.28:
-        return null, stats
+        # Cross-camera overlap often disagrees in brightness but still shares edges.
+        phase = phase_align(gradient_image(a), gradient_image(b), mask, min_resp=0.20)
+        if phase is None or phase[2] < 0.22:
+            return null, stats
     dx, dy, resp = phase
     A = null.copy()
     A[:, 2] = (dx, dy)
@@ -668,7 +730,7 @@ def seam(rgb, old, q, oq):
         )
         diff = np.mean(abs(a - b), 2)
         paint = np.maximum(gray(a), gray(b)) > 132
-        penalty = 25 + 2.2 * g + 3 * diff + 16 * paint
+        penalty = 25 + 2.2 * g + 4.5 * diff + 16 * paint
         ids = np.arange(n)
         unary = 55 * np.log(ratio[yy, xx])
         src = np.maximum(0, unary)
@@ -714,6 +776,27 @@ def integrate(canvas, obs, r, chunk):
     oq = old["q"].astype("f")
     ov = (oq > 0) & (q > 0)
     A, stats = registration(old["rgb"], rgb, ov, r["cam"])
+    # A mixed canvas often already holds another camera, so rear/side LK fails even
+    # when the same lens's previous strip still matches. Lock to that strip instead.
+    if (
+        r["cam"] != "front"
+        and stats.get("matches", 0) < 5
+        and r["cam"] in PREV
+    ):
+        prev_box, prev_rgb, prev_q = PREV[r["cam"]]
+        old_s, rgb_s, ov_s, origin = place_overlap(
+            prev_box, prev_rgb, prev_q, box, rgb, q
+        )
+        A2, stats2 = registration(old_s, rgb_s, ov_s, r["cam"])
+        if stats2.get("matches", 0) >= 5:
+            # Union-grid affine -> current-box pixels. Translation is unchanged;
+            # a small rotation is re-expressed about the current box origin.
+            origin = np.array(origin, float)
+            R = A2[:, :2]
+            A = A2.copy()
+            A[:, 2] = R @ origin + A2[:, 2] - origin
+            stats = stats2
+            stats["fallback"] = "same-camera"
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -725,6 +808,7 @@ def integrate(canvas, obs, r, chunk):
     rgb = warp(rgb, cv.INTER_LINEAR)
     q = warp(q, cv.INTER_NEAREST)
     sem = warp(sem, cv.INTER_NEAREST)
+    PREV[r["cam"]] = (box, rgb.copy(), q.copy())
     ov = (oq > 0) & (q > 0)
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
     night = float(np.median(gray[ov])) < 78 if ov.any() else False
@@ -733,6 +817,7 @@ def integrate(canvas, obs, r, chunk):
         & (gray > (16 if night else 35))
         & (gray < (214 if night else 190))
         & (cv.morphologyEx(gray, cv.MORPH_GRADIENT, np.ones((3, 3), "B")) < (22 if night else 14))
+        & ~glare_mask(rgb)
     )
     if valid.sum() > 75:
         lo, hi = (0.86, 1.14) if night else (0.90, 1.10)
@@ -844,6 +929,7 @@ def run(t0, t1, workers):
     obs = []
     manifest = {}
     phases = []
+    PREV.clear()
     if FLAT and not (W / "flatfield.npz").exists():
         if (W / "observations.json").exists():
             raise ValueError("GT_FLATFIELD=1 needs a fresh GT_WORK: this state was built without it")

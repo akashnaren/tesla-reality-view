@@ -22,11 +22,26 @@ def bundle(s):
         p = s.cam[i]
         m = cv.imread(str(OUT / "masks" / f"{CAMS[i]}.png"), 0)
         mask.append(m)
-        x = np.flatnonzero(m[int(p[3])])
-        y = np.flatnonzero(m[:, int(p[2])])
-        inv = lambda r: np.rad2deg(
-            brentq(lambda t: t * (1 + t * t * (p[4] + t * t * p[5])) - r, 0, 1.85)
-        )
+        x = np.flatnonzero(m[int(np.clip(p[3], 0, h - 1))])
+        y = np.flatnonzero(m[:, int(np.clip(p[2], 0, w - 1))])
+        if not len(x) or not len(y):
+            x = np.array([0, w - 1])
+            y = np.array([0, h - 1])
+
+        def inv(r):
+            # Fresh 4-camera fits can put the usable rim past the old 1.85 rad
+            # bracket, or past the peak of a negative k2 polynomial.
+            def radial(t):
+                return t * (1 + t * t * (p[4] + t * t * p[5]))
+
+            ts = np.linspace(0.0, np.pi, 500)
+            rs = radial(ts)
+            peak = int(np.argmax(rs))
+            if r <= 0:
+                return 0.0
+            if r >= rs[peak] or peak == 0:
+                return float(np.rad2deg(ts[peak]))
+            return float(np.rad2deg(brentq(lambda t: radial(t) - r, 0.0, float(ts[peak]))))
         angles = lambda a, b, d: inv(abs(a - p[2 + d]) / p[d]) + inv(abs(b - p[2 + d]) / p[d])
         fov.append([angles(x[0] + 0.5, x[-1] + 0.5, 0), angles(y[0] + 0.5, y[-1] + 0.5, 1)])
         full.append([angles(0.5, w - 0.5, 0), angles(0.5, h - 0.5, 1)])
@@ -92,7 +107,8 @@ def debug(s, d):
     smallr = []
     smallo = []
     for i, name in enumerate(CAMS):
-        k = int(np.argmin([abs(x["t"] - 85.5) for x in s.fr]))
+        mid = 0.5 * (s.fr[0]["t"] + s.fr[-1]["t"])
+        k = int(np.argmin([abs(x["t"] - mid) for x in s.fr]))
         im = cv.imread(str(DATA / "frames" / name / f"{s.fr[k]['ns'][i]:06d}.jpg"))
         w, h = s.sizes[i]
         p = s.cam[i]
@@ -109,6 +125,15 @@ def debug(s, d):
         use = np.flatnonzero(c == i)
         ts = tar // 3100
         ss = src // 3100
+        if not len(use):
+            overlay = np.vstack((np.zeros((44, 1800, 3), np.uint8), np.hstack((
+                cv.resize(im, (900, 583)),
+                cv.resize(im, (900, 583)),
+            ))))
+            cv.imwrite(str(debug / f"{name}-transfer.jpg"), overlay)
+            smallo.append(cv.resize(overlay, (860, 300)))
+            stats.append([0, 0.0, 0.0, 0.0, 0.0, 0])
+            continue
         pair = Counter(zip(ts[use].tolist(), ss[use].tolist())).most_common(1)[0][0]
         ix = np.flatnonzero((ts == pair[0]) & (ss == pair[1]))
         kt = pair[0] // NC
@@ -176,9 +201,13 @@ def debug(s, d):
                 len(ix),
             ]
         )
+    cols = 2
+    tiles = list(smallr)
+    if len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
     cv.imwrite(
         str(debug / "rectified-contact.jpg"),
-        np.vstack([np.hstack(smallr[k : k + 2]) for k in range(0, 6, 2)]),
+        np.vstack([np.hstack(tiles[k : k + cols]) for k in range(0, len(tiles), cols)]),
     )
     cv.imwrite(str(debug / "transfer-contact.jpg"), np.vstack(smallo))
     return stats
@@ -270,7 +299,8 @@ def main():
     pairs = []
     E = np.diag([1, -1, 1])
     C = np.diag([-1, 1, 1])
-    for l, r in [(2, 3), (4, 5)]:
+    mirrors = [(2, 3), (4, 5)] if NC == 6 else [(2, 3)]
+    for l, r in mirrors:
         trans = d["pos"][l] - E @ d["pos"][r]
         ang = np.rad2deg(Rot.from_matrix(d["R"][l].T @ E @ d["R"][r] @ C).magnitude())
         pairs.append((100 * np.linalg.norm(trans), ang))
@@ -309,7 +339,10 @@ def main():
     ]
     for i, n in enumerate(CAMS):
         k, med, p90, sm, mx, count = stats[i]
-        lines.append(f"|{n}|{k}|{med:.2f} / {p90:.2f}|{count} / {sm:.2f} / {mx:.2f}|")
+        if k:
+            lines.append(f"|{n}|{k}|{med:.2f} / {p90:.2f}|{count} / {sm:.2f} / {mx:.2f}|")
+        else:
+            lines.append(f"|{n}|0|n/a|0 / n/a / n/a|")
     lines += [
         "",
         "The rear is retained. Its masked rim and bumper are not extrapolated into the rectified view. Confidence in the usable optical core is much higher than in the extreme rim or its absolute longitudinal mount. Rectified images use a forward pinhole crop, not a full-width fill of a nearly 180° fisheye. Inspection of the rectified drive-through images showed straight masonry joints, posts and lane edges. All six paired overlays place projections on the same identifiable landmarks (traffic signal supports, façade edges, signs and trees); the front has the largest transfer errors.",

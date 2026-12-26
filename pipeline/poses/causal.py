@@ -25,7 +25,10 @@ def run():
         cum += number
         uv = a["uv"]
         data.append((ids, a["ptr"], uv))
-        rays.append(c.unproject(uv) @ c.T_ego_cam[:3, :3].T)
+        # Fisheye unproject returns NaN outside rmax. Keep rays per observation;
+        # eligibility stays per track. Mixing those lengths is a shape mismatch.
+        ray = c.unproject(uv) @ c.T_ego_cam[:3, :3].T
+        rays.append(ray)
         offsets.append(c.row_time(0, uv[:, 1]))
     eligible = np.concatenate(elig)
     M = np.zeros((cum, 3, 3))
@@ -77,6 +80,8 @@ def run():
         cc = np.concatenate(cc)
         rr = np.concatenate(rr)
         tau = np.concatenate(tau)
+        finite = np.isfinite(rr).all(axis=1) & np.isfinite(tau)
+        ids, cc, rr, tau = ids[finite], cc[finite], rr[finite], tau[finite]
         vel = (
             rp.T
             @ np.r_[

@@ -371,16 +371,34 @@ def reconstruct(stage):
         mod("road.scene", "live", "stitched")
     elif stage == "atlas":
         inv = read("inventory.json")
+        # Night lamp falloff is what draws the horizontal road bands. The flat
+        # field is fit from overlapping looks at the same asphalt, so lane paint
+        # stays a world feature rather than a camera pattern.
+        os.environ["GT_FLATFIELD"] = "1"
         env = dict(
             os.environ,
             STITCH_START=str(inv["window"][0]),
             STITCH_END=str(inv["window"][1]),
+            GT_FLATFIELD="1",
         )
         command(
             PY, "-c", "from pipeline.stitch.v2data import schedule; schedule()", env=env
         )
         for a, b in inv["moving"]:
             mod("groundtex.atlas", a, b, "--workers", 3)
+        # Rear paint is scored against the front-owned atlas. If the backup
+        # camera is off, rebuild the atlas once with the refined projection.
+        if (Path("calib/rig.json").exists() and "back" in read("calib/rig.json").get("cameras", {})):
+            command(PY, "-u", "-m", "pipeline.groundtex.rear_align")
+            aligned = read("work/run/rear-align.json") if Path("work/run/rear-align.json").exists() else {}
+            if aligned.get("applied"):
+                shutil.rmtree("work/run/atlas", ignore_errors=True)
+                shutil.rmtree("work/run/atlas-state", ignore_errors=True)
+                command(
+                    PY, "-c", "from pipeline.stitch.v2data import schedule; schedule()", env=env
+                )
+                for a, b in inv["moving"]:
+                    mod("groundtex.atlas", a, b, "--workers", 3)
         # The upstream verifier checks the real bytes, mesh and alpha before
         # serializing statistics. A lens with zero registered observations has
         # no median. Represent only those undefined report fields as JSON null.

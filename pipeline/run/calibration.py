@@ -456,9 +456,42 @@ def target_map():
     return [{c: {} for c in CAMS} for _ in range(2)]
 
 
+def fresh():
+    """Solve a drive-local rig when the installation has no stored bundle."""
+    W.mkdir(parents=True, exist_ok=True)
+    binlink(HOME / "work/calib/build/rig_ba", W / "build/rig_ba")
+    env = dict(os.environ, RS=str(Path.cwd()), PYTHONPATH=str(HOME), BA_THREADS=os.environ.get("BA_THREADS", "4"))
+    py = sys.executable
+    scripts = [
+        [py, "-u", str(HOME / "pipeline/calib/features.py")],
+        [py, "-u", str(HOME / "pipeline/calib/solve.py"), "all"],
+        [py, "-u", str(HOME / "pipeline/calib/solve.py"), "A"],
+        [py, "-u", str(HOME / "pipeline/calib/solve.py"), "B"],
+        [py, "-u", str(HOME / "pipeline/calib/ground.py")],
+        [py, "-u", str(HOME / "pipeline/calib/scale.py")],
+        [py, "-u", str(HOME / "pipeline/calib/deliver.py")],
+    ]
+    for cmd in scripts:
+        print("$", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True, env=env)
+    dest = HOME / "calib"
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2("calib/rig.json", dest / "rig.json")
+    shutil.copytree("calib/masks", dest / "masks", dirs_exist_ok=True)
+    write(
+        W / "verification.json",
+        dict(mode="fresh", selected="fresh", warnings=["no stored rig; solved from this drive"]),
+    )
+    print("selected fresh", flush=True)
+
+
 def run():
     mode = os.environ.get("RUN_RIG", "verify")
-    saved = read(HOME / "calib/rig.json")
+    stored = HOME / "calib/rig.json"
+    if not stored.is_file():
+        fresh()
+        return
+    saved = read(stored)
     old = saved["cameras"]
     meta = read("data/drive/meta.json")
     if set(meta["cams"]) != set(old) or any(

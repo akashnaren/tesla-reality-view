@@ -533,6 +533,7 @@ def run(a):
             GT_OUT="work/run/atlas",
             GROUND_VERSION="2",
             GROUND_THREADS="4",
+            GT_FLATFIELD="1",
         )
         upstream = raw
         legacy_upstream = raw
@@ -543,7 +544,10 @@ def run(a):
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
             if k in ("inventory", "calibration"):
-                inputs["installed_rig"] = sig(HOME / "calib/rig.json")
+                rig_path = HOME / "calib/rig.json"
+                inputs["installed_rig"] = (
+                    sig(rig_path) if rig_path.is_file() else {"missing": True}
+                )
             if k == "atlas" and env.get("GT_FLATFIELD") == "1":
                 inputs["flatfield"] = True
             if k == "calibration":
@@ -791,6 +795,7 @@ def viewer_host(args):
     with socket.socket() as s:
         s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     url=f'http://127.0.0.1:{port}'
+    (HOME/'scene').mkdir(parents=True, exist_ok=True)
     host=subprocess.Popen(['bun',HOME/'deploy/serve.ts',HOME/'viewer/dist',HOME/'scene',str(port),'127.0.0.1'])
     try:
         for _ in range(100):

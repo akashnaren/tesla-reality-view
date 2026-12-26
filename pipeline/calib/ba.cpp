@@ -119,6 +119,12 @@ int main(int argc, char **argv) {
       problem.SetParameterLowerBound(p, k, mu[k] * .48);
       problem.SetParameterUpperBound(p, k, mu[k] * 1.75);
     }
+    // Principal point stays near the sensor centre. A night rear fit otherwise
+    // slides cx/cy by >100 px and warps the ground projection.
+    problem.SetParameterLowerBound(p, 2, mu[2] - 36);
+    problem.SetParameterUpperBound(p, 2, mu[2] + 36);
+    problem.SetParameterLowerBound(p, 3, mu[3] - 36);
+    problem.SetParameterUpperBound(p, 3, mu[3] + 36);
     if (mode == 2)
       problem.SetParameterBlockConstant(p);
   }
