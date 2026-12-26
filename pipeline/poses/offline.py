@@ -281,7 +281,7 @@ class Fit:
 
     def bycam(self):
         e = self.errors()
-        return [e[self.cam == i] for i in range(6)]
+        return [e[self.cam == i] for i in range(NC)]
 
     def save(self):
         e = self.errors()

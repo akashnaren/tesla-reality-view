@@ -362,7 +362,9 @@ def main():
             "offline3d": length(p),
             "offlineXY": length(p[:, :2]),
             "causal3d": length(q),
-            "wheel": float(np.trapezoid(D["speed"], t)),
+            "wheel": float(
+                (np.trapezoid if hasattr(np, "trapezoid") else np.trapz)(D["speed"], t)
+            ),
             "gpsXY": length(gps),
         },
         gpswheel=list(map(float, np.percentile(100 * (drc / gpc - 1), [10, 50, 90]))),

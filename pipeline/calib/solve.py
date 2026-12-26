@@ -88,6 +88,20 @@ class Scene:
             (NC, 16),
         ).copy()
         self.sig[:, :2] = f[:, None] * 0.35
+        if NC == 4:
+            # A 20 s night drive has few rear tracks. Loose cx/yaw lets the
+            # backup fisheye wander off the liftgate (cx≈868, yaw≈151°) and
+            # the ground projection warps. Keep the Model Y mount prior tight.
+            self.sig[:, :2] = f[:, None] * 0.16
+            self.sig[:, 2:4] = 10
+            self.sig[:, 8:11] = [0.05, 0.05, 0.06]
+            self.sig[:, 11:14] = [0.06, 0.05, 0.06]
+            self.sig[0, 11] = 0.04
+            self.sig[1, :2] = f[1] * 0.10
+            self.sig[1, 2:4] = 6
+            self.sig[1, 4:6] = [0.08, 0.035]
+            self.sig[1, 8:11] = [0.03, 0.03, 0.035]
+            self.sig[1, 11:14] = [0.04, 0.03, 0.04]
         self.pixels = []
         for k in range(len(fr)):
             for c in range(NC):
