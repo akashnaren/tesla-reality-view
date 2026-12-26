@@ -102,9 +102,9 @@ class FallbackShiftGate(unittest.TestCase):
         A = np.array([[1, 0, 2.4], [0, 1, 0.0]], np.float32)
         stats = dict(matches=14, after_cm=1.4, fallback="same-camera")
         front = np.zeros((40, 40), np.uint8)
-        front[18:22, :] = 220
+        front[18:22, 8:16] = 220
         moved = np.zeros_like(front)
-        moved[18:22, 5:] = 220
+        moved[18:22, 28:36] = 220
         self.assertFalse(
             atlas.accept_fallback(
                 A,
@@ -112,7 +112,25 @@ class FallbackShiftGate(unittest.TestCase):
                 box_wh=(40, 40),
                 front_rgb=front,
                 warped_rgb=moved,
-                front_mask=front > 0,
+                front_mask=np.ones((40, 40), bool),
+            )
+        )
+
+    def test_accepts_small_shift_when_bright_centroids_disagree(self):
+        A = np.array([[1, 0, 0.3], [0, 1, -0.1]], np.float32)
+        stats = dict(matches=14, after_cm=0.4, fallback="same-camera")
+        front = np.zeros((40, 40), np.uint8)
+        front[4:8, 4:8] = 220
+        moved = np.zeros_like(front)
+        moved[30:36, 30:36] = 220
+        self.assertTrue(
+            atlas.accept_fallback(
+                A,
+                stats,
+                box_wh=(40, 40),
+                front_rgb=front,
+                warped_rgb=moved,
+                front_mask=np.ones((40, 40), bool),
             )
         )
 
@@ -128,6 +146,16 @@ class PaintAndFeather(unittest.TestCase):
         locked = atlas.lock_paint_owners(ids, rgb, q)
         paint = locked[10:14, 2:22]
         self.assertEqual(len(np.unique(paint)), 1)
+
+    def test_paint_lock_does_not_take_uncovered_cells(self):
+        current = np.ones((8, 8), np.int32)
+        locked = np.full((8, 8), 2, np.int32)
+        prev = np.ones((8, 8), np.int32)
+        q = np.ones((8, 8), np.float32)
+        q[:, 4:] = 0
+        covered = atlas.cover_paint_lock(locked, current, prev, 2, q)
+        self.assertTrue(np.all(covered[:, :4] == 2))
+        self.assertTrue(np.all(covered[:, 4:] == 1))
 
     def test_feather_reduces_strip_step_without_moving_paint(self):
         rgb = np.full((32, 48, 3), 50, np.uint8)

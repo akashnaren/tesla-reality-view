@@ -806,7 +806,13 @@ FALLBACK_MAX_PX = 6.0  # 24 cm on the 4 cm canvas. 30–39 cm shifts sit near th
 
 
 def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mask=None):
-    """Keep a same-camera fallback only when the shift is small and paint-consistent."""
+    """Keep a same-camera fallback only when the shift stays well below the LK cap.
+
+    Night side and rear overlaps also contain headlights and glare, so a centroid
+    of every bright pixel in the front overlap is not a paint-alignment check.
+    The useful same-camera locks on this drive are well under 2 px; the bad
+    repeater locks sit at 7.5–9.8 px, next to the 10 px LK cap.
+    """
     if stats.get("matches", 0) < 5:
         return False
     w, h = box_wh
@@ -816,13 +822,14 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
         return False
     if float(stats.get("after_cm", 0.0)) > 8.0:
         return False
-    # Side and rear cameras do not share the front camera's exposure, so judge
-    # the fallback by paint geometry rather than raw colour against the front.
+    # When both views show a compact lane mark, reject a shift that walks that
+    # mark off the front paint. Ignore sparse glare speckles.
     if (
         front_rgb is not None
         and warped_rgb is not None
         and front_mask is not None
         and np.any(front_mask)
+        and float(np.linalg.norm(shift)) > 1.5
     ):
         front_gray = (
             cv.cvtColor(front_rgb, cv.COLOR_BGR2GRAY) if front_rgb.ndim == 3 else front_rgb
@@ -833,11 +840,10 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
             else warped_rgb
         )
         front_paint = front_mask & (front_gray > 140)
-        warp_paint = front_mask & (warp_gray > 140)
-        if front_paint.sum() >= 8 and warp_paint.sum() >= 8:
-            fy, fx = np.nonzero(front_paint)
-            wy, wx = np.nonzero(warp_paint)
-            if float(np.hypot(fx.mean() - wx.mean(), fy.mean() - wy.mean())) > 2.0:
+        if 12 <= int(front_paint.sum()) <= 0.18 * int(front_mask.sum()):
+            near = cv.dilate(front_paint.astype("B"), np.ones((5, 5), "B")) > 0
+            warp_paint = front_mask & (warp_gray > 140)
+            if warp_paint.sum() >= 12 and float(near[warp_paint].mean()) < 0.35:
                 return False
     return True
 
@@ -877,6 +883,16 @@ def lock_paint_owners(ids, rgb, q=None):
     return out
 
 
+def cover_paint_lock(locked, current, prev_id, new_id, new_q):
+    """Drop paint-lock reassignments the winning camera did not photograph."""
+    out = locked.copy()
+    uncovered = (out == new_id) & (new_q <= 0)
+    out[uncovered] = current[uncovered]
+    give_back = (out != current) & (out != new_id) & (out != prev_id)
+    out[give_back] = current[give_back]
+    return out
+
+
 def feather_strip(rgb, labels, other, radius=6):
     """Multi-band blend across ownership cuts. Paint stays with its owner."""
     seam = np.zeros(labels.shape, bool)
@@ -887,7 +903,9 @@ def feather_strip(rgb, labels, other, radius=6):
     dist = cv.distanceTransform((~seam).astype(np.uint8), cv.DIST_L2, 5)
     weight = np.clip(1.0 - dist / float(radius), 0, 1) * 0.5
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
-    paint = gray > 140
+    paint = cv.dilate((gray > 118).astype("B"), np.ones((3, 3), "B")) > 0
+    # A neighbour that sampled off the camera is black. Do not feather that in.
+    paint |= cv.cvtColor(other, cv.COLOR_BGR2GRAY) < 8
     weight[paint] = 0
     low_a = cv.GaussianBlur(rgb, (0, 0), 2.0).astype(np.float32)
     low_b = cv.GaussianBlur(other, (0, 0), 2.0).astype(np.float32)
@@ -1062,14 +1080,21 @@ def integrate(canvas, obs, r, chunk):
     old["rgb"][sel] = rgb[sel]
     old["q"][sel] = q[sel]
     old["ok"][sel] = sok[sel]
-    locked = lock_paint_owners(old["id"], old["rgb"], old["q"].astype("f"))
+    locked = cover_paint_lock(
+        lock_paint_owners(old["id"], old["rgb"], old["q"].astype("f")),
+        old["id"],
+        prev_id,
+        len(obs) + 1,
+        q,
+    )
     new_id = len(obs) + 1
-    take_new = locked == new_id
-    keep_old = (locked != new_id) & (prev_id > 0)
+    take_new = (locked == new_id) & (q > 0)
+    keep_old = (locked == prev_id) & (prev_id > 0)
     old["id"] = locked
     old["rgb"][keep_old] = prev_rgb[keep_old]
     old["rgb"][take_new] = rgb[take_new]
     old["q"][keep_old] = prev_q[keep_old]
+    old["q"][take_new] = q[take_new]
     old_reg[keep_old] = prev_reg[keep_old]
     old_reg[take_new] = rgb_reg[take_new]
     canvas.put(box, old)
@@ -1121,11 +1146,29 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
             Y, X = np.mgrid[y : y + hh, x : x + ww]
             xy = origin + (np.stack((X, Y), -1) + 0.5) * cell
             rgb = np.uint8(np.clip(rgb * localfield(r, xy, "gain") + 0.5, 0, 255))
-        out[ys, xs, :3] = rgb[ys - y, xs - x, ::-1]
+        cam = inputs()[1][r["cam"]]
+        covered = cam.mask_at(uv)[ys - y, xs - x]
+        out[ys[covered], xs[covered], :3] = rgb[ys[covered] - y, xs[covered] - x, ::-1]
         if guard is not None:
             accepted = guard(r, uv, ys - y, xs - x, k)
             out[ys[~accepted], xs[~accepted]] = 0
     owners = [int(v) for v in np.unique(labels[alpha > 0]) if v]
+    holes = (alpha > 0) & (np.max(out[:, :, :3], axis=2) < 8)
+    if holes.any():
+        for oid in owners:
+            if not holes.any():
+                break
+            r = obs[oid - 1]
+            uv = uvgrid(r, origin, (size, size), cell, 4 if fine else 2)
+            rgb = photo(r, uv, False, lighting=True)
+            if "field" in r:
+                Y, X = np.mgrid[0:size, 0:size]
+                xy = origin + (np.stack((X, Y), -1) + 0.5) * cell
+                rgb = np.uint8(np.clip(rgb * localfield(r, xy, "gain") + 0.5, 0, 255))
+            cam = inputs()[1][r["cam"]]
+            take = holes & cam.mask_at(uv) & (np.max(rgb, axis=2) >= 8)
+            out[take, :3] = rgb[take][:, ::-1]
+            holes &= ~take
     if len(owners) > 1:
         owner_rgb = {}
         for oid in owners:
