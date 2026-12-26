@@ -802,7 +802,7 @@ def seam(rgb, old, q, oq):
     ) & (q > 0)
 
 
-FALLBACK_MAX_PX = 3.5  # 14 cm on the 4 cm canvas; the LK cap of 10 px is 40 cm.
+FALLBACK_MAX_PX = 6.0  # 24 cm on the 4 cm canvas. 30–39 cm shifts sit near the 40 cm LK cap.
 
 
 def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mask=None):
@@ -816,20 +816,14 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
         return False
     if float(stats.get("after_cm", 0.0)) > 8.0:
         return False
+    # Side and rear cameras do not share the front camera's exposure, so judge
+    # the fallback by paint geometry rather than raw colour against the front.
     if (
         front_rgb is not None
         and warped_rgb is not None
         and front_mask is not None
         and np.any(front_mask)
     ):
-        err = np.median(
-            np.abs(
-                warped_rgb[front_mask].astype(np.int16)
-                - front_rgb[front_mask].astype(np.int16)
-            )
-        )
-        if err > 18:
-            return False
         front_gray = (
             cv.cvtColor(front_rgb, cv.COLOR_BGR2GRAY) if front_rgb.ndim == 3 else front_rgb
         )
@@ -843,7 +837,7 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
         if front_paint.sum() >= 8 and warp_paint.sum() >= 8:
             fy, fx = np.nonzero(front_paint)
             wy, wx = np.nonzero(warp_paint)
-            if float(np.hypot(fx.mean() - wx.mean(), fy.mean() - wy.mean())) > 1.25:
+            if float(np.hypot(fx.mean() - wx.mean(), fy.mean() - wy.mean())) > 2.0:
                 return False
     return True
 
@@ -875,6 +869,10 @@ def lock_paint_owners(ids, rgb, q=None):
                     continue
                 scores.append(float(q[mask & (ids == value)].mean()) + 0.01 * n)
             best = values[int(np.argmax(scores))]
+        # Keep the marking on one owner, but do not hand paint to a strip that
+        # barely touches it: that is what punched dark gaps through lane lines.
+        if counts.max() < 0.45 * mask.sum():
+            continue
         out[mask] = best
     return out
 

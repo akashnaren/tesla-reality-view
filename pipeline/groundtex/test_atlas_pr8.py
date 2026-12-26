@@ -104,7 +104,7 @@ class FallbackShiftGate(unittest.TestCase):
         front = np.zeros((40, 40), np.uint8)
         front[18:22, :] = 220
         moved = np.zeros_like(front)
-        moved[18:22, 3:] = 220
+        moved[18:22, 5:] = 220
         self.assertFalse(
             atlas.accept_fallback(
                 A,
