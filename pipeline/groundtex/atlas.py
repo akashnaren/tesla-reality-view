@@ -885,6 +885,16 @@ def lock_paint_owners(ids, rgb, q=None):
     return out
 
 
+def keep_painted_cells(ids, prev_id, prev_rgb, new_id, new_rgb):
+    """Do not hand a painted cell to a camera that shows asphalt there."""
+    prev_gray = cv.cvtColor(prev_rgb, cv.COLOR_BGR2GRAY) if prev_rgb.ndim == 3 else prev_rgb
+    new_gray = cv.cvtColor(new_rgb, cv.COLOR_BGR2GRAY) if new_rgb.ndim == 3 else new_rgb
+    out = ids.copy()
+    lost = (out == new_id) & (prev_id > 0) & (prev_gray > 118) & (new_gray <= 118)
+    out[lost] = prev_id[lost]
+    return out
+
+
 def cover_paint_lock(locked, current, prev_id, new_id, new_q):
     """Drop paint-lock reassignments the winning camera did not photograph."""
     out = locked.copy()
@@ -1082,6 +1092,13 @@ def integrate(canvas, obs, r, chunk):
     old["rgb"][sel] = rgb[sel]
     old["q"][sel] = q[sel]
     old["ok"][sel] = sok[sel]
+    old_reg[sel] = rgb_reg[sel]
+    kept = keep_painted_cells(old["id"], prev_id, prev_rgb, len(obs) + 1, rgb)
+    restore = kept != old["id"]
+    old["id"] = kept
+    old["rgb"][restore] = prev_rgb[restore]
+    old["q"][restore] = prev_q[restore]
+    old_reg[restore] = prev_reg[restore]
     locked = cover_paint_lock(
         lock_paint_owners(old["id"], old["rgb"], old["q"].astype("f")),
         old["id"],
@@ -1089,6 +1106,7 @@ def integrate(canvas, obs, r, chunk):
         len(obs) + 1,
         q,
     )
+    locked = keep_painted_cells(locked, prev_id, prev_rgb, len(obs) + 1, rgb)
     new_id = len(obs) + 1
     take_new = (locked == new_id) & (q > 0)
     keep_old = (locked == prev_id) & (prev_id > 0)

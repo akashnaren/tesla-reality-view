@@ -150,6 +150,16 @@ class PaintAndFeather(unittest.TestCase):
         self.assertEqual(int(locked[8, 4]), 1)
         self.assertEqual(int(locked[8, 20]), 2)
 
+    def test_painted_cell_stays_with_the_camera_that_shows_paint(self):
+        ids = np.full((6, 6), 2, np.int32)
+        prev_id = np.ones((6, 6), np.int32)
+        prev_rgb = np.full((6, 6, 3), 40, np.uint8)
+        prev_rgb[2:4, :] = 210
+        new_rgb = np.full((6, 6, 3), 40, np.uint8)
+        kept = atlas.keep_painted_cells(ids, prev_id, prev_rgb, 2, new_rgb)
+        self.assertTrue(np.all(kept[2:4, :] == 1))
+        self.assertTrue(np.all(kept[0, :] == 2))
+
     def test_paint_lock_does_not_take_uncovered_cells(self):
         current = np.ones((8, 8), np.int32)
         locked = np.full((8, 8), 2, np.int32)
