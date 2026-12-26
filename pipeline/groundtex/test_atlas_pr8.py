@@ -146,6 +146,9 @@ class PaintAndFeather(unittest.TestCase):
         locked = atlas.lock_paint_owners(ids, rgb, q)
         paint = locked[10:14, 2:22]
         self.assertEqual(len(np.unique(paint)), 1)
+        # Asphalt beside the marking keeps the seam owner.
+        self.assertEqual(int(locked[8, 4]), 1)
+        self.assertEqual(int(locked[8, 20]), 2)
 
     def test_paint_lock_does_not_take_uncovered_cells(self):
         current = np.ones((8, 8), np.int32)

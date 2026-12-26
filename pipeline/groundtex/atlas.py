@@ -851,8 +851,8 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
 def lock_paint_owners(ids, rgb, q=None):
     """Give each connected paint marking a single owner so seams cannot stair-step it."""
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY) if rgb.ndim == 3 else rgb
-    paint = gray > 118
-    paint = cv.morphologyEx(paint.astype("B"), cv.MORPH_CLOSE, np.ones((3, 3), "B"))
+    core = gray > 118
+    paint = cv.morphologyEx(core.astype("B"), cv.MORPH_CLOSE, np.ones((3, 3), "B"))
     paint = cv.dilate(paint, np.ones((3, 3), "B")) > 0
     count, labels, stats, _ = cv.connectedComponentsWithStats(paint.astype("B"), 8)
     out = ids.copy()
@@ -879,7 +879,9 @@ def lock_paint_owners(ids, rgb, q=None):
         # barely touches it: that is what punched dark gaps through lane lines.
         if counts.max() < 0.45 * mask.sum():
             continue
-        out[mask] = best
+        # Move the marking itself. Leave the asphalt beside it on the seam cut,
+        # otherwise a brightness step opens along the lane line.
+        out[mask & core] = best
     return out
 
 
