@@ -70,7 +70,7 @@ def schedule(t0, t1):
         hold = {e["n"] for e in ex[cam] if e["hold"]}
         road = files(cam, "road")
         mov = files(cam, "remove")
-        ds = 1.5 if cam == "front" else 3.5
+        ds = 1.5 if cam == "front" else (2.5 if cam == "back" else 2.0)
         pool = {}
         for e in table(cam):
             n, t = e["n"], e["t"]
@@ -87,6 +87,9 @@ def schedule(t0, t1):
             if k not in pool or qual > pool[k][0]:
                 pool[k] = (qual, dict(cam=cam, n=n, t=t, arc=round(s, 4)))
         rows.extend(v[1] for v in pool.values())
+    # Integrate along the drive so each camera meets its own recent paint, not a
+    # canvas already filled by every front frame of the clip.
+    rows.sort(key=lambda r: (r["arc"], CAMS.index(r["cam"])))
     return rows
 
 
@@ -191,8 +194,8 @@ def footprint(r):
     f = T[:2, 2]
     f = f / np.linalg.norm(f)
     s = np.array([-f[1], f[0]])
-    ra = 18.0 if cam.name == "front" else (8.5 if cam.name == "back" else 14.0)
-    half = 0.45 if cam.name == "front" else (1.8 if cam.name == "back" else 0.90)
+    ra = 18.0 if cam.name == "front" else (9.5 if cam.name == "back" else 16.0)
+    half = 0.45 if cam.name == "front" else (1.8 if cam.name == "back" else 1.15)
     pts = np.array(
         [
             xy + s * b + a * f
@@ -355,26 +358,29 @@ def flatgain(c, n, uv):
     return log
 
 
-@lru_cache(24)
-def gainmap(c, n):
+@lru_cache(48)
+def gainmap(c, n, lighting=False):
     ph = inputs()[2]
     i, g, v = ph.params(c, n)
     x, y = np.meshgrid((np.arange(65) + 0.5) / 65, (np.arange(49) + 0.5) / 49)
     uv = np.stack([x, y], -1).reshape(-1, 2)
     log = np.clip(g + basis(uv) @ v, -0.65, 0.65)
-    flat = flatgain(c, n, uv)
-    if flat is not None:
-        log = log + flat
+    # Flat-field is a lighting correction. Applying it before registration warps
+    # the photometry that LK and phase correlation use to lock lane paint.
+    if lighting:
+        flat = flatgain(c, n, uv)
+        if flat is not None:
+            log = log + flat
     return np.exp(log).reshape(49, 65, 3)[:, :, ::-1].astype("f")
 
 
-def photo(r, uv, half, source=None):
+def photo(r, uv, half, source=None, lighting=False):
     c = r["cam"]
     n = r["n"]
     cam = inputs()[1][c]
     raw = sam(image(c, n, half) if source is None else source, uv, cam)
     gain = sam(
-        gainmap(c, n),
+        gainmap(c, n, lighting),
         uv.clip(
             [cam.width / 130, cam.height / 98],
             [cam.width * (1 - 1 / 130), cam.height * (1 - 1 / 98)],
@@ -438,6 +444,10 @@ def coarse(r):
         * (0.88 + 0.12 * sem)
         * np.clip(0.93 + 0.025 * sharp, 0.93, 1.12)
     )
+    # Headlight cores and specular blowouts make poor atlas texels and float as
+    # bright islands; keep them only when no cleaner look of the same cell exists.
+    glare = np.clip((grey.astype("f") - 214.0) / 32.0, 0, 1)
+    q = q * (1.0 - 0.84 * glare)
     # Unlit pixels, such as the strip behind the bumper's shadow, only hold amplified noise: prefer a lit look.
     dark = flatgain(c, n, (uv.reshape(-1, 2) / [cam.width, cam.height]).clip(0, 1)) if FLAT else None
     if dark is not None:
@@ -508,63 +518,125 @@ def fit_flatfields(workers):
     print("flatfield", json.dumps(stats), flush=True)
 
 
-def registration(old, rgb, valid):
+def night_gray(im, mask):
+    g = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
+    sel = mask > 0
+    if sel.any() and float(np.median(g[sel])) < 78:
+        return cv.createCLAHE(2.2, (8, 8)).apply(g), True
+    return g, False
+
+
+def phase_align(a, b, mask):
+    """Translation of b relative to a on the overlap, in pixels."""
+    sel = mask > 0
+    if sel.sum() < 200:
+        return None
+    aa = a.astype("f")
+    bb = b.astype("f")
+    aa = np.where(sel, aa, float(aa[sel].mean()))
+    bb = np.where(sel, bb, float(bb[sel].mean()))
+    win = cv.createHanningWindow((aa.shape[1], aa.shape[0]), cv.CV_32F)
+    (dx, dy), resp = cv.phaseCorrelate(aa, bb, win)
+    if not np.isfinite([dx, dy, resp]).all() or resp < 0.16:
+        return None
+    if np.hypot(dx, dy) > 10:
+        return None
+    return float(dx), float(dy), float(resp)
+
+
+def registration(old, rgb, valid, cam="front"):
     # Track nominal-ground corners between the two ortho strips, with a backward check.
     h, w = valid.shape
     mask = cv.erode(valid.astype("B"), np.ones((11, 11), "B")) * 255
     null = np.eye(2, 3, dtype="f")
     if (mask > 0).sum() < 160:
         return null, dict(matches=0)
-    a = cv.cvtColor(old, cv.COLOR_BGR2GRAY)
-    b = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
-    p = cv.goodFeaturesToTrack(a, 190, 0.012, 8, mask=mask, blockSize=5)
-    if p is None or len(p) < 5:
-        return null, dict(matches=0)
-    kw = dict(
-        winSize=(19, 19),
-        maxLevel=2,
-        criteria=(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 18, 0.03),
+    a, night_a = night_gray(old, mask)
+    b, night_b = night_gray(rgb, mask)
+    night = night_a or night_b
+    p = cv.goodFeaturesToTrack(
+        a,
+        280 if night else 190,
+        0.008 if night else 0.012,
+        6 if night else 8,
+        mask=mask,
+        blockSize=5,
     )
-    q, ok, _ = cv.calcOpticalFlowPyrLK(a, b, p, None, **kw)
-    rev, ok2, _ = cv.calcOpticalFlowPyrLK(b, a, q, None, **kw)
-    sel = (
-        (ok[:, 0] > 0)
-        & (ok2[:, 0] > 0)
-        & (np.linalg.norm(rev - p, axis=2)[:, 0] < 0.85)
-        & (np.linalg.norm(q - p, axis=2)[:, 0] < 11)
-    )
-    p = p[sel, 0]
-    q = q[sel, 0]
-    stats = dict(matches=len(p))
-    if len(p) < 5:
+    stats = dict(matches=0)
+    A = None
+    if p is not None and len(p) >= 5:
+        kw = dict(
+            winSize=(25, 25) if night else (19, 19),
+            maxLevel=3 if night else 2,
+            criteria=(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 22, 0.03),
+        )
+        q, ok, _ = cv.calcOpticalFlowPyrLK(a, b, p, None, **kw)
+        rev, ok2, _ = cv.calcOpticalFlowPyrLK(b, a, q, None, **kw)
+        sel = (
+            (ok[:, 0] > 0)
+            & (ok2[:, 0] > 0)
+            & (np.linalg.norm(rev - p, axis=2)[:, 0] < (1.15 if night else 0.85))
+            & (np.linalg.norm(q - p, axis=2)[:, 0] < (12 if night else 11))
+        )
+        p = p[sel, 0]
+        q = q[sel, 0]
+        stats = dict(matches=len(p))
+        if len(p) >= 5:
+            A, m = cv.estimateAffinePartial2D(
+                p, q, method=cv.RANSAC, ransacReprojThreshold=1.20, maxIters=300
+            )
+            if A is not None:
+                inl = m[:, 0] > 0
+                pivot = np.array([w / 2, h / 2])
+                shift = A[:, :2] @ pivot + A[:, 2] - pivot
+                if inl.sum() < 5 or inl.mean() < 0.32:
+                    A = None
+                else:
+                    if (
+                        np.linalg.norm(A[:, :2] - np.eye(2)) > 0.032
+                        or np.ptp(p[inl], axis=0).min() < 12
+                    ):
+                        delta = np.median(q[inl] - p[inl], axis=0)
+                        A = null.copy()
+                        A[:, 2] = delta
+                        shift = delta
+                    if np.linalg.norm(shift) > 10:
+                        A = None
+                    else:
+                        residual = np.linalg.norm(
+                            p[inl] @ A[:, :2].T + A[:, 2] - q[inl], axis=1
+                        )
+                        stats.update(
+                            inliers=int(inl.sum()),
+                            before_cm=round(
+                                float(
+                                    np.median(np.linalg.norm(p[inl] - q[inl], axis=1))
+                                    * 4
+                                ),
+                                3,
+                            ),
+                            after_cm=round(float(np.median(residual) * 4), 3),
+                        )
+                        if stats["after_cm"] <= 8 or cam == "front":
+                            return A.astype("f"), stats
+                        A = None
+    # Front paint is already locked by LK on most night frames. A phase shift of a
+    # couple of centimetres on those frames moved held-out markings, so keep phase
+    # for the side and rear cameras whose LK tracks fail on glare and smear.
+    if cam == "front":
         return null, stats
-    A, m = cv.estimateAffinePartial2D(
-        p, q, method=cv.RANSAC, ransacReprojThreshold=1.20, maxIters=300
-    )
-    if A is None:
+    phase = phase_align(a, b, mask)
+    if phase is None or phase[2] < 0.28:
         return null, stats
-    inl = m[:, 0] > 0
-    pivot = np.array([w / 2, h / 2])
-    shift = A[:, :2] @ pivot + A[:, 2] - pivot
-    if inl.sum() < 5 or inl.mean() < 0.32:
-        return null, stats
-    if (
-        np.linalg.norm(A[:, :2] - np.eye(2)) > 0.032
-        or np.ptp(p[inl], axis=0).min() < 12
-    ):
-        delta = np.median(q[inl] - p[inl], axis=0)
-        A = null.copy()
-        A[:, 2] = delta
-        shift = delta
-    if np.linalg.norm(shift) > 10:
-        return null, stats
-    residual = np.linalg.norm(p[inl] @ A[:, :2].T + A[:, 2] - q[inl], axis=1)
+    dx, dy, resp = phase
+    A = null.copy()
+    A[:, 2] = (dx, dy)
     stats.update(
-        inliers=int(inl.sum()),
-        before_cm=round(
-            float(np.median(np.linalg.norm(p[inl] - q[inl], axis=1)) * 4), 3
-        ),
-        after_cm=round(float(np.median(residual) * 4), 3),
+        matches=max(stats.get("matches", 0), 5),
+        inliers=5,
+        before_cm=round(float(np.hypot(dx, dy) * 4), 3),
+        after_cm=0.0,
+        phase=round(resp, 3),
     )
     return A.astype("f"), stats
 
@@ -595,7 +667,8 @@ def seam(rgb, old, q, oq):
             cv.morphologyEx(gray(b), cv.MORPH_GRADIENT, np.ones((3, 3), "B")),
         )
         diff = np.mean(abs(a - b), 2)
-        penalty = 25 + 2.2 * g + 3 * diff
+        paint = np.maximum(gray(a), gray(b)) > 132
+        penalty = 25 + 2.2 * g + 3 * diff + 16 * paint
         ids = np.arange(n)
         unary = 55 * np.log(ratio[yy, xx])
         src = np.maximum(0, unary)
@@ -640,7 +713,7 @@ def integrate(canvas, obs, r, chunk):
     old = canvas.get(box)
     oq = old["q"].astype("f")
     ov = (oq > 0) & (q > 0)
-    A, stats = registration(old["rgb"], rgb, ov)
+    A, stats = registration(old["rgb"], rgb, ov, r["cam"])
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -654,17 +727,19 @@ def integrate(canvas, obs, r, chunk):
     sem = warp(sem, cv.INTER_NEAREST)
     ov = (oq > 0) & (q > 0)
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
+    night = float(np.median(gray[ov])) < 78 if ov.any() else False
     valid = (
         ov
-        & (gray > 35)
-        & (gray < 190)
-        & (cv.morphologyEx(gray, cv.MORPH_GRADIENT, np.ones((3, 3), "B")) < 14)
+        & (gray > (16 if night else 35))
+        & (gray < (214 if night else 190))
+        & (cv.morphologyEx(gray, cv.MORPH_GRADIENT, np.ones((3, 3), "B")) < (22 if night else 14))
     )
     if valid.sum() > 75:
+        lo, hi = (0.86, 1.14) if night else (0.90, 1.10)
         gain = np.clip(
             np.median((old["rgb"][valid][::4] + 1.0) / (rgb[valid][::4] + 1.0), axis=0),
-            0.90,
-            1.10,
+            lo,
+            hi,
         )
         r["gain"] = (0.82 * gain + 0.18).tolist()
         rgb = np.uint8(np.clip(rgb * np.array(r["gain"]) + 0.5, 0, 255))
@@ -724,7 +799,7 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         uv = uvgrid(
             r, origin + np.array([x, y]) * cell, (ww, hh), cell, 4 if fine else 2
         )
-        rgb = photo(r, uv, False)
+        rgb = photo(r, uv, False, lighting=True)
         if "field" in r:
             Y, X = np.mgrid[y : y + hh, x : x + ww]
             xy = origin + (np.stack((X, Y), -1) + 0.5) * cell

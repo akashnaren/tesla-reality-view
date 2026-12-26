@@ -19,11 +19,18 @@ def rot(y):
     return np.array([[np.cos(y), -np.sin(y)], [np.sin(y), np.cos(y)]])
 
 
+def night_frame(im):
+    """True when the remapped road is lit only by lamps: median channel sum is low."""
+    b, g, r = cv.split(im)
+    return float(np.median(b.astype("f") + g.astype("f") + r.astype("f"))) < 140
+
+
 def road_color(im):
     b, g, r = cv.split(im)
     b, g, r = b.astype("f"), g.astype("f"), r.astype("f")
     grass = (g > r * 1.30 + 5) & (g > b * 1.15 + 4)
-    verydark = (b + g + r) < 62
+    # Night asphalt is dark but still textured; the daytime floor drops those pixels.
+    verydark = (b + g + r) < (28 if night_frame(im) else 62)
     strong = (np.maximum.reduce([b, g, r]) - np.minimum.reduce([b, g, r]) > 70) & ~(
         (r > b * 1.22) & (g > b * 1.15)
     )
@@ -114,6 +121,9 @@ def build():
             im = cv.imread(str(D / "frames" / NAMES[ci] / f"{ns[k, ci]:06d}.jpg"))
             rgb = cv.remap(im, mp, None, cv.INTER_LINEAR)
             gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY)
+            night = night_frame(rgb)
+            if night:
+                gray = cv.createCLAHE(2.0, (8, 8)).apply(gray)
             m = road_color(rgb) & valid
             m = cv.erode(m, disk)
             m[: HP + 2] = 0
@@ -129,15 +139,15 @@ def build():
                         continue
                     corn = cv.goodFeaturesToTrack(
                         gray[y : y + 120, x : x + 120],
-                        2,
-                        0.025,
-                        17,
+                        6 if night else 2,
+                        0.012 if night else 0.025,
+                        12 if night else 17,
                         mask=vv,
                         blockSize=7,
                     )
                     if corn is not None:
                         cs.extend((corn.reshape(-1, 2) + [x, y]).astype(int).tolist())
-            return gray, m, np.array(cs).reshape(-1, 2), origin
+            return gray, m, np.array(cs).reshape(-1, 2), origin, night
 
         def sample_uv(k, c, pp):
             p = cams[c][2] + pp * CELL
@@ -158,7 +168,7 @@ def build():
                 if qq >= 0 and kt[k] - kt[ix[qq]] < 8:
                     targets.append(ix[qq])
             for ci in range(len(cams)):
-                gray, mask0, cs, org = view(k, ci)
+                gray, mask0, cs, org, night = view(k, ci)
                 if not len(cs):
                     continue
                 world = (org + cs * CELL) @ rot(yaw[k, ci]).T + xy[k, ci]
@@ -184,11 +194,12 @@ def build():
                         ]
                         if not len(ids):
                             continue
-                        other, om, _, _ = view(j, cj)
+                        other, om, _, _, _ = view(j, cj)
                         for a in ids:
                             px, py = cs[a]
                             tpl = gray[py - HP : py + HP + 1, px - HP : px + HP + 1]
-                            if tpl.shape != (2 * HP + 1, 2 * HP + 1) or tpl.std() < 5:
+                            min_std = 3.0 if night else 5.0
+                            if tpl.shape != (2 * HP + 1, 2 * HP + 1) or tpl.std() < min_std:
                                 continue
                             A = np.column_stack((rm, sp[a] - rm @ [sid, sid]))
                             roi = cv.warpAffine(
