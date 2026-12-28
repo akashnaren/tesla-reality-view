@@ -50,7 +50,8 @@ def binlink(src, dst):
 def main():
     stage = sys.argv[1]
     if stage == "inventory":
-        inventory(sys.argv[2], json.loads(sys.argv[3]), HOME / "calib/rig.json")
+        rig = None if os.environ.get("RUN_RIG") == "calibrate" else HOME / "calib/rig.json"
+        inventory(sys.argv[2], json.loads(sys.argv[3]), rig)
     elif stage == "ingest":
         ingest()
     else:

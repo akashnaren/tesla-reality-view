@@ -34,6 +34,7 @@ from transactions import (
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.getenv("RS_INSTALL", HERE.parents[1])).resolve()
+sys.path.append(str(HOME))  # for `pipeline.*` when started as a script
 PREVIEW = [
     "inventory",
     "ingest",
@@ -181,6 +182,22 @@ def outputs(root, k):
 # Bump for changed producer environment/arguments; the actual controller digest
 # is recorded independently as runner_version on every invocation.
 DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6c82"
+
+
+def solver_input():
+    solver = HOME / "work/calib/build/rig_ba"
+    if not solver.is_file():
+        raise ValueError(
+            "calibrating from this drive needs the solver; build it with: cmake -S pipeline/calib -B work/calib/build "
+            "-DCMAKE_BUILD_TYPE=Release && cmake --build work/calib/build -j4"
+        )
+    return sig(solver)
+
+
+def calibrate_inputs():
+    """An installed rig is only the fallback here, so it may be missing."""
+    found = {n: sig(HOME / "calib" / n) for n in ("rig.json", "masks") if (HOME / "calib" / n).exists()}
+    return dict(rig_ba=solver_input(), rig_mode="calibrate", fallback=found)
 
 
 def sources(stage, legacy=None):
@@ -542,7 +559,9 @@ def run(a):
                 forced = True
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
-            if k in ("inventory", "calibration"):
+            if k == "calibration" and a.rig == "calibrate":
+                inputs.update(calibrate_inputs())
+            elif k in ("inventory", "calibration") and a.rig != "calibrate":
                 rig_path = HOME / "calib/rig.json"
                 inputs["installed_rig"] = (
                     sig(rig_path) if rig_path.is_file() else {"missing": True}
@@ -550,7 +569,7 @@ def run(a):
             if k == "atlas":
                 flag = env.get("GT_FLATFIELD")
                 inputs["flatfield"] = flag if flag in ("0", "1") else "auto"
-            if k == "calibration":
+            if k == "calibration" and a.rig != "calibrate":
                 mask_path = HOME / "calib/masks"
                 inputs["installed_masks"] = (
                     sig(mask_path) if mask_path.exists() else {"missing": True}
@@ -559,7 +578,9 @@ def run(a):
                 # Fresh solves have no stored bundle yet. Hash the verify inputs
                 # only when a stored rig is present, so a clean clone can reach
                 # calibration instead of aborting on missing install files.
-                if a.rig != "stored" and rig_path.is_file():
+                if not rig_path.is_file():
+                    inputs["rig_ba"] = solver_input()
+                elif a.rig != "stored":
                     ba = HOME / "work/calib/build/rig_ba"
                     inputs["rig_ba"] = sig(ba) if ba.is_file() else {"missing": True}
                     inputs["gross_baseline_sha256"] = hashlib.sha256(
@@ -772,6 +793,8 @@ def run(a):
                         measured = read(receipt)
                         r["rig"] = measured
                         r["warnings"] = measured["warnings"]
+                        for line in measured.get("message", []):
+                            print(line, flush=True)
                 r["commands_run"] = [
                     line[2:]
                     for line in log.read_text(errors="replace").splitlines()
@@ -825,9 +848,10 @@ if __name__ == "__main__":
     r.add_argument("--name", required=True)
     r.add_argument(
         "--rig",
-        choices=["stored", "verify", "refit"],
+        choices=["stored", "verify", "refit", "calibrate"],
         default="verify",
-        help="hardware compatibility gate; explicit refit requires supported motion and improvement on reserved images",
+        help="hardware compatibility gate; explicit refit requires supported motion and improvement on reserved images; "
+        "calibrate solves a four-camera rig from this drive and falls back to an installed or nominal rig",
     )
     r.add_argument("--quality", choices=["preview", "full"], default="preview")
     g = r.add_mutually_exclusive_group()

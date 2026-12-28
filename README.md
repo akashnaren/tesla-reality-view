@@ -115,13 +115,13 @@ mkdir -p scene
 bun deploy/serve.ts viewer/dist scene 8090 127.0.0.1
 ```
 
-Put four-camera clips (front, back, left repeater, right repeater), `1280×960`, with Tesla SEI telemetry, in a folder. Install a calibrated rig at `calib/rig.json` plus `calib/masks/`. This repository does not ship footage or a rig. Calibration can be solved from the footage; `pipeline/calib/build_prior_rig.py` is the fallback prior.
+Put four-camera clips (front, back, left repeater, right repeater), `1280×960`, with Tesla SEI telemetry, in a folder. This repository does not ship footage or a rig. Add `--rig calibrate` to solve a rig from the clips themselves ([how it works, and when it refuses](pipeline/calib/README.md#short-four-camera-drives)), or install a calibrated one at `calib/rig.json` plus `calib/masks/`.
 
 From the repository root, with the four-camera set as the default:
 
 ```sh
-.venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
-.venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive --quality full
+.venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive --rig calibrate
+.venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive --rig calibrate --quality full
 .venv/bin/python pipeline/run/drive.py status --name my-drive
 ```
 

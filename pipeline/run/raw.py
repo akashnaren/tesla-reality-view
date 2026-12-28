@@ -20,8 +20,7 @@ def write(path, obj):
 
 
 def inventory(source, bounds, rig_path):
-    rig_file = Path(rig_path)
-    rig = json.loads(rig_file.read_text())["cameras"] if rig_file.is_file() else None
+    rig = json.loads(Path(rig_path).read_text())["cameras"] if rig_path and Path(rig_path).is_file() else None
     groups = {}
     for p in sorted(Path(source).rglob("*.mp4")):
         name, sep, c = p.stem.rpartition("-")

@@ -32,6 +32,9 @@ B = Rot.from_euler("ZY", np.column_stack((YAW, -np.array(PITCH))), degrees=True)
 
 
 class Scene:
+    # How far a frame may move from the telemetry path: rotation (rad), then position (m).
+    pose_sigma = (0.035, 0.035, 0.013, 0.28, 0.28, 0.45)
+
     def __init__(self, split="all"):
         self.split = split
         self.w = W / split
@@ -329,7 +332,7 @@ class Scene:
         nf = self.nf
         fname = self.w / "ba.txt"
         out = self.w / "solution.bin"
-        sig = np.broadcast_to([0.035, 0.035, 0.013, 0.28, 0.28, 0.45], (nf, 6)).copy()
+        sig = np.broadcast_to(self.pose_sigma, (nf, 6)).copy()
         if mode == 2:
             sig[:] = 1e6
             sig[np.flatnonzero(self.valid)[0]] = (
