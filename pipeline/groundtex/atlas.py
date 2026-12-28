@@ -15,7 +15,9 @@ from pipeline.common.rig import Trajectory, load_rig, frame_table
 from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
+from pipeline.groundtex import chroma
 from pipeline.groundtex import flatfield
+from pipeline.groundtex import lane_consensus
 from pipeline.groundtex.night import flatfield_enabled
 
 C = 0.04
@@ -529,8 +531,9 @@ def flat_samples(r):
     if not valid.any():
         return None
     im = cv.GaussianBlur(image(c, n, True), (0, 0), 1.5)
-    rgb = photo(r, uv, True, im).astype("f")[valid][:, ::-1]
-    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3)
+    bgr = photo(r, uv, True, im).astype("f")[valid]
+    rgb = bgr[:, ::-1]
+    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3) & ~chroma.red_cast_samples(bgr)
     cell = (ix[valid].astype("i8") << 32) + iy[valid]
     return cell[keep], (uv[valid] / [cam.width, cam.height])[keep], np.log(rgb[keep] + 4)
 
@@ -607,6 +610,42 @@ def gradient_image(gray):
 
 
 PREV = {}
+LANE_LOCK_CM = 1.5
+
+
+def _lane_lock(old, rgb, valid, A, stats, row, box):
+    """Nudge a strip onto the canvas lane ridges when the residual is still large."""
+    if valid is None or int(np.asarray(valid).sum()) < 80:
+        return A, stats
+    h, w = valid.shape
+    warped = cv.warpAffine(rgb, A, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP)
+    before = lane_consensus.residual_cm(old, warped, valid)
+    if before is None or before < LANE_LOCK_CM:
+        return A, stats
+    tr = inputs()[0]
+    heading = tr.T_world_ego(row["t"])[:2, 0]
+    along, left = lane_consensus.road_axes_from_heading(heading)
+    origin = np.array(box[:2], float) * C
+    dx, dy, lock = lane_consensus.overlap_shift(
+        old, warped, valid, origin, C, along, left
+    )
+    if not lock.get("applied"):
+        stats = dict(stats)
+        stats["lane_lock"] = lock
+        return A, stats
+    candidate = lane_consensus.compose_translation(A, dx, dy)
+    trial = cv.warpAffine(
+        rgb, candidate, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP
+    )
+    after = lane_consensus.residual_cm(old, trial, valid)
+    stats = dict(stats)
+    stats["lane_lock"] = dict(lock, before_cm=round(before, 3), after_cm=None if after is None else round(after, 3))
+    if after is None or after > before - 0.25:
+        stats["lane_lock"]["applied"] = False
+        stats["lane_lock"]["reason"] = "residual did not improve"
+        return A, stats
+    return candidate, stats
+
 
 
 def place_overlap(box_a, rgb_a, q_a, box_b, rgb_b, q_b):
@@ -986,6 +1025,7 @@ def integrate(canvas, obs, r, chunk):
             else:
                 stats = dict(stats)
                 stats["fallback_rejected"] = True
+    A, stats = _lane_lock(old_reg, rgb_reg, ov, A, stats, r, box)
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -1016,7 +1056,8 @@ def integrate(canvas, obs, r, chunk):
             lo,
             hi,
         )
-        r["gain"] = (0.82 * gain + 0.18).tolist()
+        mixed = chroma.mix_dark_gain(0.82 * gain + 0.18, float(np.median(gray[valid])))
+        r["gain"] = chroma.bound_chroma(mixed).tolist()
         rgb = np.uint8(np.clip(rgb * np.array(r["gain"]) + 0.5, 0, 255))
     # Agreeing second observation also admits flat non-road regions. Semantic road
     # already carries the fitted ground prior or comes from the actual exposed pixels.
@@ -1133,6 +1174,9 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
+    covered = out[:, :, 3] > 250
+    bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
+    out[:, :, :3] = bgr[:, :, ::-1]
     if grade is not None:
         grade(out, k, origin, cell)
     import io

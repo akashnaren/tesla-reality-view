@@ -388,11 +388,13 @@ def reconstruct(stage):
         )
         for a, b in inv["moving"]:
             mod("groundtex.atlas", a, b, "--workers", 3)
-        # Rear paint is scored against the front-owned atlas. If the backup
+        # Rear and repeater paint is scored against the front-owned atlas. If a
         # camera is off, rebuild the atlas once with the refined projection.
         if (Path("calib/rig.json").exists() and "back" in read("calib/rig.json").get("cameras", {})):
             command(PY, "-u", "-m", "pipeline.groundtex.rear_align")
-            aligned = read("work/run/rear-align.json") if Path("work/run/rear-align.json").exists() else {}
+            aligned = read("work/run/rig-align.json") if Path("work/run/rig-align.json").exists() else {}
+            if not aligned:
+                aligned = read("work/run/rear-align.json") if Path("work/run/rear-align.json").exists() else {}
             if aligned.get("applied"):
                 shutil.rmtree("work/run/atlas", ignore_errors=True)
                 shutil.rmtree("work/run/atlas-state", ignore_errors=True)

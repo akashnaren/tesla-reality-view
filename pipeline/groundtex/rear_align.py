@@ -1,11 +1,12 @@
-"""Refine the backup camera against front-placed road paint.
+"""Refine backup and repeater cameras against front-placed road paint.
 
 Night 4-camera BA can leave the rear fisheye a few degrees or a few dozen pixels
-off the liftgate mount. The atlas lane in the ego lane is mostly owned by the
-front camera, so a rear projection error shows up as held-out paint displacement
-even when consecutive rear strips register to each other. This search uses only
-rear frames that the atlas did not observe, and it skips held-out times when
-RS_HOLDOUT is set, so the published rig is not fit to the evaluation blocks.
+off the liftgate mount, and the repeaters a smaller residual off the B-pillar
+look. The atlas lane in the ego lane is mostly owned by the front camera, so a
+projection error shows up as held-out paint displacement even when consecutive
+strips of the same lens register to each other. This search uses only frames
+that the atlas did not observe, and it skips held-out times when RS_HOLDOUT is
+set, so the published rig is not fit to the evaluation blocks.
 """
 
 import argparse
@@ -18,6 +19,31 @@ from scipy.spatial.transform import Rotation as Rot
 from pipeline.common.holdout import held
 from pipeline.common.rig import frame_table, load_rig
 from pipeline.heldout.evaluate import Context, View, paint
+
+ALIGN_CAMS = ("back", "left_repeater", "right_repeater")
+SEARCH = {
+    "back": dict(
+        cx=(-28.0, -24.0, -20.0, -16.0, -12.0, -8.0, 8.0),
+        yaw=(-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, 1.0, 1.5),
+        roll=(-1.0, 1.0, 2.0),
+        median_drop=3.0,
+        p90_drop=2.0,
+    ),
+    "left_repeater": dict(
+        cx=(-16.0, -12.0, -8.0, -4.0, 4.0, 8.0, 12.0),
+        yaw=(-2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
+        roll=(-1.5, -1.0, 1.0, 1.5),
+        median_drop=2.0,
+        p90_drop=1.5,
+    ),
+    "right_repeater": dict(
+        cx=(-16.0, -12.0, -8.0, -4.0, 4.0, 8.0, 12.0),
+        yaw=(-2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
+        roll=(-1.5, -1.0, 1.0, 1.5),
+        median_drop=2.0,
+        p90_drop=1.5,
+    ),
+}
 
 
 def _read(path):
@@ -41,28 +67,32 @@ def _apply(cam, base_T, base_p, yaw, roll, cx):
     cam.params = params
 
 
-def _frames(state):
+def unused_rows(state, cam, margin=0.15):
+    """Frames of `cam` that the atlas did not observe and that are outside RS_HOLDOUT."""
     used = {(row["cam"], row["n"]) for row in _read(Path(state) / "observations.json")}
     have = set.intersection(
         *[
-            {int(p.stem) for p in Path("masks", kind, "back").glob("*.png")}
+            {int(p.stem) for p in Path("masks", kind, cam).glob("*.png")}
             for kind in ("road", "sky", "dyn")
         ]
     )
-    rows = [
+    return [
         row
-        for row in frame_table("back")
+        for row in frame_table(cam)
         if row["n"] in have
-        and ("back", row["n"]) not in used
-        and not held(row["t"], margin=0.15)
+        and (cam, row["n"]) not in used
+        and not held(row["t"], margin=margin)
     ]
-    return rows
 
 
-def _score(ctx, rows):
+def _frames(state):
+    return unused_rows(state, "back")
+
+
+def _score(ctx, rows, cam="back"):
     cms = []
     for row in rows:
-        view = View(ctx, "back", row["n"], row["t"])
+        view = View(ctx, cam, row["n"], row["t"])
         cms.extend(cm for cm, _region in paint(ctx, view))
     if len(cms) < 8:
         return None
@@ -87,6 +117,78 @@ def _better(candidate, incumbent):
     return candidate["cost"] < incumbent["cost"] - 0.4
 
 
+def _improved(best, baseline, best_score, spec):
+    return (
+        best_score["median_cm"] <= baseline["median_cm"] - spec["median_drop"]
+        and best_score["p90_cm"] <= baseline["p90_cm"] - spec["p90_drop"]
+        and (best["yaw"] or best["roll"] or best["cx"])
+    )
+
+
+def align_camera(ctx, cam_name, rows, rig_path):
+    spec = SEARCH[cam_name]
+    cam = ctx.rig[cam_name]
+    base_T = cam.T_ego_cam.copy()
+    base_p = cam.params.copy()
+    baseline = _score(ctx, rows, cam_name)
+    if baseline is None:
+        return dict(applied=False, reason="paint was not readable", frames=len(rows), cam=cam_name)
+    print(cam_name, "align baseline", json.dumps(baseline), "frames", len(rows), flush=True)
+
+    best = dict(yaw=0.0, roll=0.0, cx=0.0)
+    best_score = baseline
+
+    def consider(yaw, roll, cx):
+        nonlocal best, best_score
+        _apply(cam, base_T, base_p, yaw, roll, cx)
+        scored = _score(ctx, rows, cam_name)
+        print(
+            cam_name,
+            "align trial",
+            dict(yaw=yaw, roll=roll, cx=cx),
+            json.dumps(scored),
+            flush=True,
+        )
+        if _better(scored, best_score):
+            best = dict(yaw=float(yaw), roll=float(roll), cx=float(cx))
+            best_score = scored
+
+    for cx in spec["cx"]:
+        consider(0.0, 0.0, cx)
+    cx = best["cx"]
+    for yaw in spec["yaw"]:
+        consider(yaw, 0.0, cx)
+    yaw = best["yaw"]
+    for roll in spec["roll"]:
+        consider(yaw, roll, cx)
+
+    _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
+    improved = _improved(best, baseline, best_score, spec)
+    report = dict(
+        cam=cam_name,
+        frames=len(rows),
+        baseline=baseline,
+        selected=best if improved else dict(yaw=0.0, roll=0.0, cx=0.0),
+        selected_score=best_score if improved else baseline,
+        applied=bool(improved),
+    )
+    if not improved:
+        print(cam_name, "align kept the delivered rig", json.dumps(report), flush=True)
+        return report
+
+    doc = _read(rig_path)
+    camera = doc["cameras"][cam_name]
+    T = np.array(camera["T_ego_cam"], float)
+    rot = Rot.from_euler("ZYX", [best["yaw"], 0.0, best["roll"]], degrees=True).as_matrix()
+    T[:3, :3] = rot @ T[:3, :3]
+    camera["T_ego_cam"] = T.tolist()
+    camera["params"] = list(camera["params"])
+    camera["params"][2] = float(camera["params"][2] + best["cx"])
+    _write(rig_path, doc)
+    print(cam_name, "align applied", json.dumps(report), flush=True)
+    return report
+
+
 def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/rig.json"):
     atlas = Path(atlas)
     state = Path(state)
@@ -96,79 +198,41 @@ def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/ri
         report = dict(applied=False, reason=reason, **extra)
         Path("work/run").mkdir(parents=True, exist_ok=True)
         _write(Path("work/run/rear-align.json"), report)
+        _write(Path("work/run/rig-align.json"), dict(applied=False, cameras={}, reason=reason))
         print("rear align skipped", json.dumps(report), flush=True)
         return False
 
-    if "back" not in load_rig(rig_path) or not (atlas / "ground.json").exists():
+    rig = load_rig(rig_path)
+    if "back" not in rig or not (atlas / "ground.json").exists():
         return skip("missing backup camera or atlas")
-    rows = _frames(state)
-    if len(rows) < 6:
-        return skip("too few unused rear frames", frames=len(rows))
 
     ctx = Context(atlas, (640, 480))
-    cam = ctx.rig["back"]
-    base_T = cam.T_ego_cam.copy()
-    base_p = cam.params.copy()
-    baseline = _score(ctx, rows)
-    if baseline is None:
-        return skip("rear paint was not readable", frames=len(rows))
-    print("rear align baseline", json.dumps(baseline), "frames", len(rows), flush=True)
+    reports = {}
+    for cam_name in ALIGN_CAMS:
+        if cam_name not in rig:
+            reports[cam_name] = dict(applied=False, reason="camera missing", cam=cam_name)
+            continue
+        rows = unused_rows(state, cam_name)
+        if len(rows) < 6:
+            reports[cam_name] = dict(
+                applied=False, reason="too few unused frames", frames=len(rows), cam=cam_name
+            )
+            print(cam_name, "align skipped", json.dumps(reports[cam_name]), flush=True)
+            continue
+        reports[cam_name] = align_camera(ctx, cam_name, rows, rig_path)
 
-    best = dict(yaw=0.0, roll=0.0, cx=0.0)
-    best_score = baseline
-
-    def consider(yaw, roll, cx):
-        nonlocal best, best_score
-        _apply(cam, base_T, base_p, yaw, roll, cx)
-        scored = _score(ctx, rows)
-        print(
-            "rear align trial",
-            dict(yaw=yaw, roll=roll, cx=cx),
-            json.dumps(scored),
-            flush=True,
-        )
-        if _better(scored, best_score):
-            best = dict(yaw=float(yaw), roll=float(roll), cx=float(cx))
-            best_score = scored
-
-    for cx in (-28.0, -24.0, -20.0, -16.0, -12.0, -8.0, 8.0):
-        consider(0.0, 0.0, cx)
-    cx = best["cx"]
-    for yaw in (-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, 1.0, 1.5):
-        consider(yaw, 0.0, cx)
-    yaw = best["yaw"]
-    for roll in (-1.0, 1.0, 2.0):
-        consider(yaw, roll, cx)
-
-    _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
-    improved = (
-        best_score["median_cm"] <= baseline["median_cm"] - 3.0
-        and best_score["p90_cm"] <= baseline["p90_cm"] - 2.0
-        and (best["yaw"] or best["roll"] or best["cx"])
-    )
-    report = dict(
-        frames=len(rows),
-        baseline=baseline,
-        selected=best if improved else dict(yaw=0.0, roll=0.0, cx=0.0),
-        selected_score=best_score if improved else baseline,
-        applied=bool(improved),
-    )
+    back = reports.get("back", dict(applied=False, reason="missing backup camera"))
     Path("work/run").mkdir(parents=True, exist_ok=True)
-    _write(Path("work/run/rear-align.json"), report)
-    if not improved:
-        print("rear align kept the delivered rig", json.dumps(report), flush=True)
+    _write(Path("work/run/rear-align.json"), back)
+    applied = any(item.get("applied") for item in reports.values())
+    _write(
+        Path("work/run/rig-align.json"),
+        dict(applied=applied, cameras=reports),
+    )
+    if not applied:
+        print("rig align kept the delivered cameras", json.dumps(reports), flush=True)
         return False
-
-    doc = _read(rig_path)
-    spec = doc["cameras"]["back"]
-    T = np.array(spec["T_ego_cam"], float)
-    rot = Rot.from_euler("ZYX", [best["yaw"], 0.0, best["roll"]], degrees=True).as_matrix()
-    T[:3, :3] = rot @ T[:3, :3]
-    spec["T_ego_cam"] = T.tolist()
-    spec["params"] = list(spec["params"])
-    spec["params"][2] = float(spec["params"][2] + best["cx"])
-    _write(rig_path, doc)
-    print("rear align applied", json.dumps(report), flush=True)
+    print("rig align applied", json.dumps({k: v.get("applied") for k, v in reports.items()}), flush=True)
     return True
 
 
