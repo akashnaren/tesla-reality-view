@@ -186,8 +186,14 @@ DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6
 
 def calibrate_inputs():
     """An installed rig is only the fallback here, so it may be missing."""
+    solver = HOME / "work/calib/build/rig_ba"
+    if not solver.is_file():
+        raise ValueError(
+            "--rig calibrate needs its solver; build it with: cmake -S pipeline/calib -B work/calib/build "
+            "-DCMAKE_BUILD_TYPE=Release && cmake --build work/calib/build -j4"
+        )
     found = {n: sig(HOME / "calib" / n) for n in ("rig.json", "masks") if (HOME / "calib" / n).exists()}
-    return dict(rig_ba=sig(HOME / "work/calib/build/rig_ba"), fallback=found)
+    return dict(rig_ba=sig(solver), fallback=found)
 
 
 def sources(stage, legacy=None):

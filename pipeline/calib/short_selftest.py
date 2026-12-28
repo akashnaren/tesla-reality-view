@@ -328,8 +328,15 @@ def full_drive(root, ba, truth):
         q["params"][0] *= 1.25
         q["params"][1] *= 1.25
     ws.install_rig(wrong)
-    receipt, rig, said = ws.calibrate(patch=distrust)
-    check("installed rig does not fit this drive" in said, "a wrong installed rig is refused")
+    receipt, _, said = ws.calibrate(patch=distrust)
+    check(
+        "installed rig does not fit this drive" in said and receipt["selected"] == "nominal",
+        "a wrong installed rig is refused; the nominal one, close to this invented car, passes",
+    )
+    unlike = (
+        f"{distrust}\nshort.nominal = lambda sizes: json.load(open({str(ws.install / 'calib/rig.json')!r}))['cameras']"
+    )
+    receipt, rig, said = ws.calibrate(patch="import json\n" + unlike)
     check(receipt["selected"] is None and rig is None and "No usable rig" in said, "the run stops when nothing fits")
 
 
