@@ -185,7 +185,7 @@ class Context:
     def __init__(self, atlas, size):
         self.rig = load_rig()
         self.traj = Trajectory()
-        self.photometry = Photometry("stitched-ground-v2")
+        self.photometry = Photometry("stitched-ground-v2", root=".")  # like every other input here, not the shell's RS
         self.atlas = Atlas(atlas)
         self.size = size
         ts = np.arange(self.traj.t[0], self.traj.t[-1], 0.02)
