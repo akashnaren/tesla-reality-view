@@ -542,6 +542,8 @@ def run(a):
                 forced = True
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
+            if k == "atlas" and env.get("GT_PAINT") == "1":
+                inputs["paint"] = True
             if k in ("inventory", "calibration"):
                 rig_path = HOME / "calib/rig.json"
                 inputs["installed_rig"] = (

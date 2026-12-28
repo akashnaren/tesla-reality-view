@@ -12,6 +12,7 @@ from scipy.spatial import cKDTree
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import maximum_flow, breadth_first_order
 from pipeline.common.rig import Trajectory, load_rig, frame_table
+from pipeline.groundtex import paint
 from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
@@ -32,6 +33,7 @@ FLAT_PITCH = 0.20
 from pipeline.common.cams import CAMS
 from pipeline.common.holdout import held
 cv.setNumThreads(1)
+PAINT = os.getenv("GT_PAINT", "0") == "1"  # solve all photographs' offsets on lane paint first
 
 
 def dump(p, v):
@@ -279,7 +281,11 @@ def corrected_xy(r, xy):
         xy = xy + localfield(r, xy, "d")
     A = np.array(r.get("A", [[1, 0, 0], [0, 1, 0]]))
     pivot = np.array(r.get("pivot", [0, 0]))
-    return (xy - pivot) @ A[:, :2].T + pivot + A[:, 2]
+    xy = (xy - pivot) @ A[:, :2].T + pivot + A[:, 2]
+    if "paint" in r:
+        tr, rig, _ = inputs()
+        xy = xy + paint.shift(tr, rig[r["cam"]], r["t"], r["paint"], xy)
+    return xy
 
 
 def uvgrid(r, origin, size, cell, step):
@@ -946,11 +952,14 @@ def integrate(canvas, obs, r, chunk):
     ov = (oq > 0) & (q > 0)
     # Register on the uncorrected photographs. Flat-field colours stay on the
     # canvas for seam cuts; using them for LK moved held-out front paint.
-    A, stats = registration(old_reg, rgb_reg, ov, r["cam"])
+    # A pairwise fit on top of the joint solution would chase the canvas again and undo it.
+    joint = "paint" in r
+    A, stats = (np.eye(2, 3, dtype="f"), dict(joint=True)) if joint else registration(old_reg, rgb_reg, ov, r["cam"])
     # A mixed canvas often already holds another camera, so rear/side LK fails even
     # when the same lens's previous strip still matches. Lock to that strip instead.
     if (
-        r["cam"] != "front"
+        not joint
+        and r["cam"] != "front"
         and stats.get("matches", 0) < 5
         and r["cam"] in PREV
     ):
@@ -1184,6 +1193,11 @@ def run(t0, t1, workers):
     rows = [r for r in schedule(t0, t1) if (r["cam"], r["n"]) not in seen]
     print("start", t0, t1, "sources", len(rows), flush=True)
     ts = time.monotonic()
+    if PAINT and rows:
+        with ThreadPoolExecutor(workers) as ex:
+            fit = paint.register(rows, lambda q: ex.map(coarse, q), *inputs()[:2], CAMS, workers)
+        dump(W / "paint.json", fit)
+        print("paint", {k: v for k, v in fit.items() if k != "car"}, "elapsed", round(time.monotonic() - ts), flush=True)
     with ThreadPoolExecutor(workers) as ex:
         for j in range(0, len(rows), workers * 2):
             batch = rows[j : j + workers * 2]

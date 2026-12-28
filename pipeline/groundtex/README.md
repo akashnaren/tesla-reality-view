@@ -64,6 +64,20 @@ It renders four fisheye cameras over a known road, runs this stage with the vari
 4. Estimate broad illumination residuals using neutral, flat, measured pixels across overlaps, with higher weight for good front observations. These gains are smooth in metres: they correct exposure/chroma, never blend detailed images. Per-frame residual similarities, robust registration errors and the local displacement/gain field are retained in `$GT_WORK/observations.json` and `$GT_WORK/fields/` (world origin XY, ENU warp in metres and BGR channel gain, 0.32 m pitch, axes south→north / west→east). These are ground mapping residuals, not an independently identified physical suspension or clock error.
 5. Intersect rig validity, sky, dynamic instance and available mover-removal masks with semantic road or independent appearance support on the fitted road surface. The quality pass also requires nearby measured ground geometry. Recover a hole only from a surviving real photograph. The alpha rim is a signed-distance taper on support, not fabricated pavement. Texture each tile directly from native JPEG samples and export the shared height grid. The 4 cm ownership grid is never upsampled as the road's RGB.
 
+### Paint registration (opt-in)
+
+`GT_PAINT=1` lines the photographs up on their road markings before anything is stitched, in place of the pairwise registration in step 2, which finds almost no corners on night asphalt and leaves lane lines stepping sideways at cuts. Every overlapping pair is compared on its paint, and one robust least-squares problem ([paint.py](paint.py)) finds a small correction for each photograph: a part that varies smoothly in time and is shared by the four cameras, plus a constant per camera. Each photograph moves as a whole, so real lane shifts, dashes and arrows keep their shape.
+
+- It needs overlapping photographs with paint in them; elsewhere the poses are kept. The result is written to `paint.json` in `GT_WORK`, which must be fresh. Without the variable the output is unchanged.
+- The correction applies to the atlas only. Trajectory, rig, vehicles and splats keep the original poses, so the atlas can sit some centimetres away from them, and a comparison against uncorrected photographs can look worse while the lines get straighter.
+- Lines more than 4 m to the side and the left repeater improve least.
+
+```sh
+GT_PAINT=1 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name my-drive
+python -m pipeline.groundtex.paint_selftest      # synthetic road with known lines, no GPU
+python -m pipeline.groundtex.paint_eval --help   # sideways jumps and ghost width of an atlas's lines
+```
+
 ### Reading the proof
 
 `proof.py` decodes the actual WebPs and premultiplies for sampling. Chase renders intersect the exact SW–NE height triangles, apply mip sampling and four anisotropic taps, and retain v4 splats through transparent ground. Comparison poses are the viewer's actual 1440×900 transforms, not an approximation. The local v3 and Studio v4 drive files have identical SHA-1, `d4dc02dd4937a5dcb380a5d1a7363562556fdf97`. The ground-only plates deliberately omit HUD, ego and objects; they are not browser screenshots.
