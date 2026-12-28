@@ -1,5 +1,7 @@
 # Held-out photographs
 
+Render on your Mac. Score a real drive on the Mac mini. `evaluate` exits off Apple Silicon macOS unless the unit-test override is set. `selftest` uses that override because it builds a synthetic road.
+
 Builds the ground without some blocks of photographs, draws it into exactly those photographs, and reports
 where it is wrong and what kind of error it is.
 

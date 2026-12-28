@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image
 
 from pipeline.common.cams import CAMS
+from pipeline.common.render_target import require_render_host
 from pipeline.groundtex import atlas, paint
 
 STEP, FINE = 0.04, 0.02  # metres along and across the road
@@ -230,6 +231,7 @@ def heldout(drawn, spec):
 
 
 if __name__ == "__main__":
+    require_render_host()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--atlas", type=Path, default=Path("work/run/atlas"))
     p.add_argument("--state", type=Path, default=Path("work/run/atlas-state"))

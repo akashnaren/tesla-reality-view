@@ -1,0 +1,14 @@
+{
+  "default_target": "mac-mini",
+  "only_render_target": "mac-mini",
+  "require_platform": "darwin",
+  "require_machine": ["arm64", "aarch64"],
+  "override_flag": "--allow-non-mac-render",
+  "override_env": "RS_ALLOW_NON_MAC_RENDER",
+  "override_purpose": "unit tests on small synthetic fixtures only",
+  "final_render_destination": "google-drive",
+  "source_clips": "never deleted",
+  "work_root": "~/Library/Caches/tesla-reality-view/runs/<run_id>/",
+  "work_root_status": "PRs 10-12 move render working files here. This runner still writes under work/drives until that move.",
+  "disposal": "PRs 10-12, storage spec. This change deletes nothing."
+}

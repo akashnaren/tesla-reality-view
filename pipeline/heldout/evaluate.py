@@ -19,6 +19,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from pipeline.common.cams import CAMS
+from pipeline.common.render_target import require_render_host
 from pipeline.common.holdout import held, parse
 from pipeline.common.rig import T_world_cam, Trajectory, frame_table, load_rig
 from pipeline.photo.model import Photometry
@@ -511,6 +512,7 @@ def run(args):
 
 
 if __name__ == "__main__":
+    require_render_host()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--atlas", type=Path, default=Path("work/run/atlas"), help="folder with ground.json")
     p.add_argument("--state", type=Path, default=Path("work/run/atlas-state"), help="GT_WORK of that atlas")

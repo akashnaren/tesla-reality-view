@@ -17,6 +17,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
 from pipeline.common.holdout import held
+from pipeline.common.render_target import require_render_host
 from pipeline.common.rig import frame_table, load_rig
 from pipeline.heldout.evaluate import Context, View, paint
 
@@ -237,6 +238,7 @@ def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/ri
 
 
 if __name__ == "__main__":
+    require_render_host()
     parser = argparse.ArgumentParser()
     parser.add_argument("--atlas", default="work/run/atlas")
     parser.add_argument("--state", default="work/run/atlas-state")

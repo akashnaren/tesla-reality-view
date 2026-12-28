@@ -1,0 +1,38 @@
+"""Run the synthetic unit suite. No real footage, no full render.
+
+    python -m pipeline.run.unit_tests
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+PY = sys.executable
+
+COMMANDS = [
+    [PY, "-m", "pipeline.common.test_render_target"],
+    [PY, "-m", "pipeline.groundtex.test_atlas_pr8"],
+    [PY, "-m", "pipeline.groundtex.test_atlas_pr9"],
+    [PY, "-m", "pipeline.common.epipolar_selftest"],
+    [PY, "-m", "pipeline.run.raw_selftest"],
+    [PY, "-m", "pipeline.heldout.selftest"],
+]
+
+
+def main():
+    failed = []
+    for cmd in COMMANDS:
+        print("$", " ".join(cmd), flush=True)
+        result = subprocess.run(cmd, cwd=REPO)
+        if result.returncode != 0:
+            failed.append((cmd, result.returncode))
+    if failed:
+        for cmd, code in failed:
+            print("FAILED", code, " ".join(cmd), file=sys.stderr)
+        raise SystemExit(1)
+    print("unit suite passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

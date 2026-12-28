@@ -46,7 +46,7 @@ GT_FLATFIELD=0 .venv/bin/python pipeline/run/drive.py run /path/to/clips --name 
 
 The viewer already adds its own headlamp pools in night mode, so the atlas does not need the recorded ones.
 
-Night atlas strips also take a small road-frame lane lock after the usual overlap registration ([lane_consensus.py](lane_consensus.py)): if both lane ridges shift the same way, the new strip moves laterally by at most 12 cm. Export then bounds chroma and pulls reddish-brown asphalt toward grey without touching lane paint ([chroma.py](chroma.py)). After the first atlas, unused non-holdout frames can refine the backup camera and the two repeaters ([rear_align.py](rear_align.py)).
+Night atlas strips also take a small road-frame lane lock after the usual overlap registration ([lane_consensus.py](lane_consensus.py)): if both lane ridges shift the same way, the new strip moves laterally by at most 12 cm. Export then bounds chroma and pulls reddish-brown asphalt toward grey without touching lane paint ([chroma.py](chroma.py)). After the first atlas, unused non-holdout frames can refine the backup camera and the two repeaters ([rear_align.py](rear_align.py)). Score lane jumps with [paint_eval.py](paint_eval.py) on the Mac mini. The atlas itself refuses to run off that machine unless a unit test sets the render-target override.
 
 Limits: the contrast limit is a cautious choice, not a measurement. If one lane really is darker than the photographs show, it stays too light. Beyond 6 m to either side the value at 6 m is used, and where a route runs close beside itself the limit can change abruptly halfway between the two passes. Gains are bounded to e^±1, and lifting dim areas also lifts their noise. It does not fix geometry: misregistered overlaps still smear.
 

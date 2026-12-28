@@ -17,6 +17,7 @@ ROOT = Path.cwd()
 PY = sys.executable
 if str(HOME) not in sys.path:
     sys.path.insert(0, str(HOME))
+from pipeline.common.render_target import require_render_host
 from pipeline.groundtex.night import apply_flatfield_env
 
 
@@ -48,6 +49,7 @@ def binlink(src, dst):
 
 
 def main():
+    require_render_host()
     stage = sys.argv[1]
     if stage == "inventory":
         inventory(sys.argv[2], json.loads(sys.argv[3]), HOME / "calib/rig.json")
