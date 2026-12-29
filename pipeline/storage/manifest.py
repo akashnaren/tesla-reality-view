@@ -42,11 +42,36 @@ def empty_manifest(run_id, run_path, source_clips=None):
         "drive_proofs": [],
         "checksum_gate_passes": 0,
         "unknown_paths": [],
+        "record_outputs": True,
     }
 
 
-SECRET_NAMES = {".env", "credentials.json"}
-SECRET_GLOBS = ("*.pem", "credentials*.json", "token*.json", "keys", "keys.*")
+SECRET_NAMES = {
+    ".env",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ecdsa_sk",
+}
+SECRET_GLOBS = (
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.pkcs12",
+    "*.keystore",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+    "credentials*.json",
+    "token*.json",
+    "keys",
+    "keys.*",
+)
+OPEN_STATUSES = {"", "created", "running"}
 
 
 def is_secret_name(name):
@@ -54,6 +79,13 @@ def is_secret_name(name):
     if lowered in SECRET_NAMES or lowered.startswith(".env."):
         return True
     return any(fnmatch.fnmatch(lowered, pattern) for pattern in SECRET_GLOBS)
+
+
+def recording_open(manifest):
+    """True while refresh may record files the open run just wrote."""
+    if "record_outputs" in manifest:
+        return bool(manifest.get("record_outputs"))
+    return (manifest.get("status") or "") in OPEN_STATUSES
 
 
 def is_manifest_backup(relative):
@@ -265,6 +297,11 @@ def refresh_manifest(run_path, manifest=None):
             unknown.add(rel)
         elif prior and prior.get("origin") == "pipeline":
             origin = "pipeline"
+        elif prior is None and not recording_open(manifest):
+            # A finished run does not claim a file that appeared after the
+            # closing refresh. Keep the path unknown without treating the
+            # directory as adopted, so a later resume can still record outputs.
+            origin = "unknown"
         elif prior is None and unknown:
             # A directory adopted with unknown files does not claim later
             # strangers either, unless the pipeline recorded them.
@@ -275,4 +312,6 @@ def refresh_manifest(run_path, manifest=None):
         files.append(_file_record(run_path, path, classify_kind(rel), origin=origin))
     manifest["files"] = files
     manifest["unknown_paths"] = sorted(unknown)
+    if (manifest.get("status") or "") not in OPEN_STATUSES:
+        manifest["record_outputs"] = False
     return save_manifest(run_path, manifest)

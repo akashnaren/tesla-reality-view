@@ -607,6 +607,19 @@ class CleanupSafety(unittest.TestCase):
         cleanup(runs_root=self.root, apply=True)
         self.assertEqual(frame.read_bytes(), b"user replacement")
 
+    def test_files_added_under_frames_after_encode_survive_cleanup(self):
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        notes = self.run / "frames" / "notes.txt"
+        key = self.run / "frames" / "id_rsa"
+        notes.write_bytes(b"late notes")
+        key.write_bytes(b"synthetic-key")
+        refresh_manifest(self.run)
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True)
+            self.assertEqual(notes.read_bytes(), b"late notes")
+            self.assertEqual(key.read_bytes(), b"synthetic-key")
+
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()
         from pipeline.storage.config import load_config

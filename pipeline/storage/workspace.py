@@ -8,6 +8,7 @@ from pipeline.storage.disk import check_disk_pressure
 from pipeline.storage.manifest import (
     empty_manifest,
     load_manifest,
+    recording_open,
     refresh_manifest,
     save_manifest,
     snapshot_unknown_paths,
@@ -101,14 +102,21 @@ def prepare_run(
     clips = source_clip_paths(footage) if footage else []
     if manifest_exists(path):
         manifest = load_manifest(path)
+        if not recording_open(manifest):
+            # Classify files that appeared while the run was closed before
+            # this resume starts recording again.
+            refresh_manifest(path)
+            manifest = load_manifest(path)
         manifest["source_clips"] = [str(p) for p in clips] or manifest.get(
             "source_clips", []
         )
         manifest["status"] = "running"
+        manifest["record_outputs"] = True
         save_manifest(path, manifest)
     else:
         manifest = empty_manifest(run_id, path, source_clips=clips)
         manifest["status"] = "running"
+        manifest["record_outputs"] = True
         manifest["unknown_paths"] = preexisting
         save_manifest(path, manifest)
     refresh_manifest(path)

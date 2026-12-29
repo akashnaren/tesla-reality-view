@@ -126,6 +126,13 @@ class ExportFinal(unittest.TestCase):
             export_final(self.run, secret)
         self.assertFalse((self.run / "export" / "credentials.json").exists())
 
+    def test_private_key_name_is_refused(self):
+        secret = Path(self.tmp.name) / "id_rsa"
+        secret.write_bytes(b"synthetic-key")
+        with self.assertRaises(ExportError):
+            export_final(self.run, secret)
+        self.assertFalse((self.run / "export" / "id_rsa").exists())
+
     def test_existing_export_is_kept_without_replace(self):
         export_final(self.run, self.final)
         other = Path(self.tmp.name) / "second.mp4"
