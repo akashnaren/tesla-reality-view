@@ -223,6 +223,20 @@ def atlas_skip_inputs(env):
     }
 
 
+def atlas_env_inputs(env):
+    """Atlas cache inputs for export skips, lane flags, and the camera list.
+
+    Lane lock and repeater align stay off unless the matching variable is 1.
+    Only RS_CAMS=6 selects the six-camera list. Unset and every other value
+    use the four-camera default, so those spellings share one cache key.
+    """
+    inputs = atlas_skip_inputs(env)
+    inputs["lane_lock"] = "1" if env.get("GT_LANE_LOCK") == "1" else "0"
+    inputs["repeater_align"] = "1" if env.get("GT_REPEATER_ALIGN") == "1" else "0"
+    inputs["cams"] = "6" if env.get("RS_CAMS") == "6" else "4"
+    return inputs
+
+
 def sources(stage, legacy=None):
     names = {
         "inventory": ["ingest"],
@@ -650,7 +664,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
             if k == "atlas":
                 flag = env.get("GT_FLATFIELD")
                 inputs["flatfield"] = flag if flag in ("0", "1") else "auto"
-                inputs.update(atlas_skip_inputs(env))
+                inputs.update(atlas_env_inputs(env))
             if k == "calibration":
                 mask_path = HOME / "calib/masks"
                 inputs["installed_masks"] = (
