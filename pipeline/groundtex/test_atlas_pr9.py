@@ -649,6 +649,27 @@ class SmoothRepeaterExposure(unittest.TestCase):
         np.testing.assert_array_equal(kept[18:22], paint[18:22])
         np.testing.assert_array_equal(kept[:, :24], paint[:, :24])
 
+    def test_seam_gain_equals_the_requested_gain(self):
+        bgr = np.full((40, 56, 3), 50, np.uint8)
+        bgr[:, 24:] = 46
+        labels = np.ones((40, 56), np.int32)
+        labels[:, 24:] = 2
+        obs = [dict(cam="front"), dict(cam="right_repeater")]
+        gray = cv.cvtColor(bgr, cv.COLOR_BGR2GRAY)
+        logy = np.log(gray.astype(np.float32) + 4.0)
+        requested = float(np.clip(np.exp(float(np.median(logy[:, :24]) - np.median(logy[:, 24:]))), 0.88, 1.12))
+        self.assertGreater(requested, 1.05)
+        after = atlas.match_repeater_exposure(bgr, labels, obs)
+        seam = after[10, 24].astype(np.float32) / bgr[10, 24].astype(np.float32)
+        across = after[10, 30].astype(np.float32) / bgr[10, 30].astype(np.float32)
+        # One code value of rounding. The seam must not sit below the request
+        # by the blur loss seen when the requested gain was 1.1064.
+        tol = 1.0 / float(bgr[10, 24, 0])
+        self.assertLess(abs(float(seam[0]) - requested), tol)
+        self.assertLess(abs(float(across[0]) - requested), tol)
+        edge = after[10, 40].astype(np.float32) / bgr[10, 40].astype(np.float32)
+        self.assertAlmostEqual(float(edge[0]), 1.0, places=2)
+
     def test_neutralize_before_exposure_keeps_the_red_cast_mask(self):
         bgr = np.full((48, 64, 3), (40, 42, 44), np.uint8)
         bgr[:, 32:] = (28, 32, 62)
