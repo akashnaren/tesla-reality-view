@@ -104,7 +104,8 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         build(root)
-        env = dict(os.environ, RS_HOLDOUT=HOLD, PYTHONPATH=str(REPO))
+        # An RS left over in the shell points at another drive, which must not leak into the scores.
+        env = dict(os.environ, RS_HOLDOUT=HOLD, PYTHONPATH=str(REPO), RS=str(root / "another-drive"))
         subprocess.run([sys.executable, "-m", "pipeline.heldout.evaluate", "--out", "report"], cwd=root, env=env, check=True)
         got = json.loads((root / "report/summary.json").read_text())
     back = got["cameras"]["back"]["road_path"]
