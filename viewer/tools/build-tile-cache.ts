@@ -3,10 +3,11 @@
 // of 96), written inside the scene so it goes away with it:
 //   scenes/<name>/rsb/<tile id>.rsb   and   scenes/<name>/rsb/index.json
 // The viewer uses the cache when rsb/index.json exists and falls back to the PLY tiles otherwise. Tiles whose
-// PLY is newer than its cache entry are rebuilt; run again after a scene is replaced.
+// PLY content hash differs from the cache entry are rebuilt; run again after a scene is replaced.
 //
 // Usage: bun tools/build-tile-cache.ts <scene dir> [--force]
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { encodeRsb, parsePly } from "../src/scene/tileCodec";
@@ -19,7 +20,12 @@ const map = JSON.parse(readFileSync(path.join(dir, "map.json"), "utf8")) as { ti
 const out = path.join(dir, "rsb");
 mkdirSync(out, { recursive: true });
 const idxPath = path.join(out, "index.json");
-const index: { v: number; tiles: Record<string, { file: string; bytes: number; count: number; src: string; srcBytes: number; srcMtime: number }>; grade?: WhiteBalance; objects?: boolean; generated?: boolean; photo?: boolean; ground?: boolean } = existsSync(idxPath) ? JSON.parse(readFileSync(idxPath, "utf8")) : { v: 1, tiles: {} };
+const index: { v: number; tiles: Record<string, { file: string; bytes: number; count: number; src: string; srcBytes: number; srcSha256: string }>; grade?: WhiteBalance; objects?: boolean; generated?: boolean; photo?: boolean; ground?: boolean } = existsSync(idxPath) ? JSON.parse(readFileSync(idxPath, "utf8")) : { v: 1, tiles: {} };
+const writeIndex = () => {
+  const tiles: typeof index.tiles = {};
+  for (const id of Object.keys(index.tiles).sort()) tiles[id] = index.tiles[id];
+  writeFileSync(idxPath, JSON.stringify({ ...index, tiles }));
+};
 let inBytes = 0, outBytes = 0, built = 0;
 // road colour for the viewer's Natural grade, sampled near the driven path
 const drive = JSON.parse(readFileSync(path.join(dir, "drive.json"), "utf8")) as { x: number[]; y: number[]; z?: number[] };
@@ -32,11 +38,12 @@ for (const t of map.tiles) {
   const prev = index.tiles[t.id];
   const file = `${t.id}.rsb`;
   inBytes += st.size;
-  if (!force && !road && prev && prev.count === t.count && prev.srcBytes === st.size && prev.srcMtime === st.mtimeMs && existsSync(path.join(out, file))) {
+  const buf = readFileSync(src);
+  const srcSha256 = createHash("sha256").update(buf).digest("hex");
+  if (!force && !road && prev && prev.count === t.count && prev.srcBytes === st.size && prev.srcSha256 === srcSha256 && existsSync(path.join(out, file))) {
     outBytes += prev.bytes;
     continue;
   }
-  const buf = readFileSync(src);
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
   if (road && road.count < 120000) {
     const ply = parsePly(ab);
@@ -46,10 +53,10 @@ for (const t of map.tiles) {
   }
   const rsb = encodeRsb(ab);
   writeFileSync(path.join(out, file), rsb);
-  index.tiles[t.id] = { file, bytes: rsb.byteLength, count: t.count, src: t.file, srcBytes: st.size, srcMtime: st.mtimeMs };
+  index.tiles[t.id] = { file, bytes: rsb.byteLength, count: t.count, src: t.file, srcBytes: st.size, srcSha256 };
   outBytes += rsb.byteLength;
   built++;
-  if (built % 10 === 0) writeFileSync(idxPath, JSON.stringify(index));
+  if (built % 10 === 0) writeIndex();
 }
 const wb = road?.result();
 if (wb) index.grade = wb;
@@ -57,6 +64,6 @@ index.objects = existsSync(path.join(dir, "objects.json"));
 index.generated = existsSync(path.join(dir, "generated.json"));
 index.photo = existsSync(path.join(dir, "ibr.json"));
 index.ground = existsSync(path.join(dir, "ground", "ground.json"));
-writeFileSync(idxPath, JSON.stringify(index));
+writeIndex();
 console.log(`  grade: ${index.grade ? index.grade.gains.map((v) => v.toFixed(3)).join(" ") + " from " + index.grade.samples + " road samples" : "none"}, objects.json: ${index.objects}, generated.json: ${index.generated}, ibr.json: ${index.photo}, ground: ${index.ground}`);
 console.log(`${dir}: ${map.tiles.length} tiles (${built} built) ${(inBytes / 1e6).toFixed(0)} MB PLY -> ${(outBytes / 1e6).toFixed(0)} MB rsb in ${((performance.now() - t0) / 1000).toFixed(1)} s`);

@@ -11,6 +11,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import maximum_flow, breadth_first_order
+from pipeline.common.epipolar import pair_seed
 from pipeline.common.render_target import require_render_host
 from pipeline.common.rig import Trajectory, load_rig, frame_table
 from pipeline.photo.model import Photometry, basis
@@ -747,9 +748,7 @@ def registration(old, rgb, valid, cam="front"):
         q = q[sel, 0]
         stats = dict(matches=len(p))
         if len(p) >= 5:
-            # RANSAC draws from OpenCV's RNG. Seed each fit so the same strip
-            # pair keeps the same affine, and rear_align scores a stable atlas.
-            cv.setRNGSeed(9)
+            cv.setRNGSeed(pair_seed(cam, p.tobytes(), q.tobytes()))
             A, m = cv.estimateAffinePartial2D(
                 p, q, method=cv.RANSAC, ransacReprojThreshold=1.20, maxIters=300
             )

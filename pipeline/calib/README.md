@@ -11,7 +11,7 @@ brew install ceres-solver cmake
 bash pipeline/calib/run.sh
 ```
 
-The default root is `$HOME/dev/reality-splat`; override with `RS`. Inputs: `data/drive/{frames,cams,meta.json,timeline.npz}`. Intermediates and compiled solver: `work/calib/`. Features/pairs are cached for this drive and selection; use a fresh work root for different frames or mask geometry. The final products are `calib/rig.json`, six byte masks, `calib/report.md`, and `calib/debug/`. No neural weights or GPU are used. BA defaults to 14 threads; override with `BA_THREADS`.
+The default root is `$HOME/dev/reality-splat`; override with `RS`. Inputs: `data/drive/{frames,cams,meta.json,timeline.npz}`. Intermediates and compiled solver: `work/calib/`. Features/pairs are cached for this drive and selection; use a fresh work root for different frames or mask geometry. The final products are `calib/rig.json`, six byte masks, `calib/report.md`, and `calib/debug/`. No neural weights or GPU are used. BA defaults to 1 thread so the solve stays repeatable; override with `BA_THREADS`. The Ceres binary still pins the solver to one thread.
 
 1. `features.py` samples moving windows on the shared clock, masks bodywork and builds RootSIFT tracks across cameras and time. Split-only pairs restore sequential coverage when every other keyframe is removed.
 2. `solve.py` initializes metric points and runs `ba.cpp`, maximizing image consistency while allowing small 6-DoF corrections to the telemetry trajectory. The same solver fits two independent image subsets.
