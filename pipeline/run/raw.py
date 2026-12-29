@@ -7,7 +7,7 @@ from pathlib import Path
 import av
 import cv2
 import numpy as np
-from pipeline.ingest.ingest import CAMS, parse_packet
+from pipeline.ingest.ingest import CAMS, parse_packet, record_created_frame
 from pipeline.ingest.ingest import main as index
 from pipeline.storage.manifest import record_written
 from pipeline.storage.paths import safe_mkdir, safe_write_text, write_root_for
@@ -232,13 +232,14 @@ def ingest():
                         if not a - 0.25 <= t <= b + 0.25:
                             continue
                         path = out / f"{n:06d}.jpg"
+                        existed = path.exists() or path.is_symlink()
                         if not cv2.imwrite(
                             str(path),
                             fr.to_ndarray(format="bgr24"),
                             [cv2.IMWRITE_JPEG_QUALITY, 95],
                         ):
                             raise IOError(path)
-                        record_written(path.resolve())
+                        record_created_frame(path, existed_before=existed, wrote=True)
                         local[c].append(
                             dict(sei, n=n, idx=idx - 1, pts=pts, clip=group["name"])
                         )

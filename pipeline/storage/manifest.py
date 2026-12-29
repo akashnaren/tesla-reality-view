@@ -230,6 +230,48 @@ def record_written(file_path):
     return None
 
 
+def run_manifest_parent(file_path):
+    """Return the run directory whose manifest covers this path, if any."""
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    for parent in path.parents:
+        marker = parent / MANIFEST_NAME
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        return parent
+    return None
+
+
+def pipeline_wrote(file_path):
+    """True when this exact path is an unchanged pipeline record."""
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        recorded = path
+        for parent in path.parents:
+            marker = parent / MANIFEST_NAME
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            try:
+                contain_path(path, parent, allow_leaf_symlink=True)
+            except PathEscape:
+                recorded = path.resolve()
+                contain_path(recorded, parent)
+            manifest = load_manifest(parent)
+            rel = str(recorded.relative_to(parent))
+            for entry in manifest.get("files", []):
+                if entry.get("path") == rel and entry.get("origin") == "pipeline":
+                    return recorded_file_matches(recorded, entry)
+            return False
+    except (PathEscape, OSError, FileNotFoundError, ValueError):
+        return False
+    return False
+
+
 def record_file(run_path, file_path, kind=None, manifest=None):
     run_path = Path(run_path)
     file_path = Path(file_path)

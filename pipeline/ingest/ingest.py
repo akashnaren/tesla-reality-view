@@ -79,6 +79,12 @@ def parse_packet(buf):
     return sei, has_slice
 
 
+def record_created_frame(frame_path, existed_before, wrote):
+    """Record a frame only when this write created it. A failed write records nothing."""
+    if wrote and not existed_before:
+        record_written(Path(frame_path).resolve())
+
+
 def do_file(args):
     path, outdir, start_n, quality = args
     os.makedirs(outdir, exist_ok=True)
@@ -91,8 +97,9 @@ def do_file(args):
         sei, pts = pending[frame.pts].popleft()
         img = frame.to_ndarray(format='bgr24')
         frame_path = os.path.join(outdir, f'{n:06d}.jpg')
-        cv2.imwrite(frame_path, img, [cv2.IMWRITE_JPEG_QUALITY, quality])
-        record_written(Path(frame_path).resolve())
+        existed = os.path.lexists(frame_path)
+        wrote = cv2.imwrite(frame_path, img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        record_created_frame(frame_path, existed_before=existed, wrote=wrote)
         r = {'n': n, 'idx': idx, 'pts': pts}; r.update(sei or {})
         rows.append(r); n += 1; idx += 1
     for pkt in c.demux(st):

@@ -24,6 +24,7 @@ from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import (
     load_manifest,
     record_file,
+    record_written,
     refresh_manifest,
     save_manifest,
 )
@@ -890,6 +891,71 @@ class CleanupSafety(unittest.TestCase):
             origins[".generations/atlas-live/work/run/stage-hashes/atlas.json"],
             "unknown",
         )
+
+    def test_failed_or_preexisting_frame_write_is_not_recorded(self):
+        frames = self.run / "data" / "drive" / "frames" / "front"
+        frames.mkdir(parents=True)
+        preexisting = frames / "000001.jpg"
+        preexisting.write_bytes(b"user-frame")
+        failed = frames / "000002.jpg"
+        from pipeline.ingest.ingest import record_created_frame
+
+        record_created_frame(preexisting, existed_before=True, wrote=True)
+        record_created_frame(failed, existed_before=False, wrote=False)
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["data/drive/frames/front/000001.jpg"], "unknown")
+        self.assertNotIn("data/drive/frames/front/000002.jpg", origins)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(preexisting.read_bytes(), b"user-frame")
+
+    def test_alignment_snapshot_skips_and_keeps_stray_files(self):
+        atlas = self.run / "work" / "run" / "atlas" / "tiles"
+        atlas.mkdir(parents=True)
+        owned = atlas / "0_0.png"
+        stray = atlas / "notes.txt"
+        owned.write_bytes(b"tile")
+        stray.write_bytes(b"stray atlas")
+        record_written(owned)
+        kept = self.run / "work" / "run" / "align-inputs" / "notes.txt"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"stray align")
+        (self.run / "work" / "run" / "atlas-state").mkdir(parents=True)
+        (self.run / "calib").mkdir()
+        (self.run / "work" / "run" / "atlas-state" / "observations.json").write_bytes(b"[]\n")
+        (self.run / "calib" / "rig.json").write_bytes(b'{"cameras":{}}\n')
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.run)
+            from pipeline.common.stage_hashes import snapshot_alignment_inputs
+
+            snapshot_alignment_inputs()
+        finally:
+            os.chdir(cwd)
+        copied = self.run / "work" / "run" / "align-inputs" / "first-atlas" / "tiles" / "0_0.png"
+        skipped = self.run / "work" / "run" / "align-inputs" / "first-atlas" / "tiles" / "notes.txt"
+        self.assertEqual(kept.read_bytes(), b"stray align")
+        self.assertEqual(copied.read_bytes(), b"tile")
+        self.assertFalse(skipped.exists())
+        self.assertEqual(stray.read_bytes(), b"stray atlas")
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["work/run/align-inputs/notes.txt"], "unknown")
+        self.assertEqual(
+            origins["work/run/align-inputs/first-atlas/tiles/0_0.png"], "pipeline"
+        )
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 31 * 24 * 3600
+        os.utime(kept, (old, old))
+        refresh_manifest(self.run)
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True, now=time.time())
+            self.assertEqual(kept.read_bytes(), b"stray align")
 
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()

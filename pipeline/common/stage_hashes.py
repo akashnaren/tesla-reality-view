@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from pipeline.groundtex.rear_align import _frames
-from pipeline.storage.manifest import record_written
+from pipeline.storage.manifest import pipeline_wrote, record_written, run_manifest_parent
 
 # Each stage owns one file. A later stage must not rewrite an earlier stage's
 # declared drive output, or resume marks the earlier stage invalid.
@@ -97,9 +97,30 @@ def record_road():
     )
 
 
+def _remove_pipeline_files(root):
+    """Delete only recorded pipeline files. Leave every other file in place."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+        for name in filenames:
+            child = current / name
+            if child.is_symlink() or not child.is_file():
+                continue
+            if pipeline_wrote(child):
+                child.unlink()
+
+
 def _copy_written(source, dest):
-    """Copy one file this writer chose, then record that exact destination."""
+    """Copy one pipeline-written file, then record that exact destination."""
+    source = Path(source)
     dest = Path(dest)
+    if run_manifest_parent(source) is not None and not pipeline_wrote(source):
+        return
+    if dest.exists() or dest.is_symlink():
+        return
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, dest)
     record_written(dest.resolve())
@@ -131,7 +152,7 @@ def snapshot_alignment_inputs(atlas="work/run/atlas", state="work/run/atlas-stat
     rig = Path(rig)
     dest = ALIGN_DIR
     if dest.exists():
-        shutil.rmtree(dest)
+        _remove_pipeline_files(dest)
     dest.mkdir(parents=True, exist_ok=True)
     if atlas.is_dir():
         _copy_written_tree(atlas, dest / "first-atlas")
@@ -144,8 +165,11 @@ def snapshot_alignment_inputs(atlas="work/run/atlas", state="work/run/atlas-stat
     if "back" in rig_doc.get("cameras", {}) and (state / "observations.json").is_file():
         frames = [int(row["n"]) for row in _frames(state)]
     frames_path = dest / "frames.json"
-    frames_path.write_text(json.dumps(frames) + "\n")
-    record_written(frames_path.resolve())
+    if run_manifest_parent(frames_path) is None or (
+        not frames_path.exists() and not frames_path.is_symlink()
+    ):
+        frames_path.write_text(json.dumps(frames) + "\n")
+        record_written(frames_path.resolve())
     return write_hashes(
         "atlas",
         dict(
