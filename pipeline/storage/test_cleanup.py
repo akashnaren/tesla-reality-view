@@ -12,6 +12,7 @@ from pipeline.storage.cleanup import (
     load_rollout,
     prune_expired_failed_scratch,
     safe_delete,
+    verified_rollout,
 )
 from pipeline.storage.drive_proof import verify_drive_proof
 from pipeline.storage.export import export_final
@@ -138,14 +139,14 @@ class CleanupSafety(unittest.TestCase):
         mark_encoded(self.run)
         refresh_manifest(self.run)
 
-        real_unlink = Path.unlink
+        real_unlink = os.unlink
 
-        def flaky(self_path, *args, **kwargs):
-            if self_path.name == "0001.png":
+        def flaky(path, *args, **kwargs):
+            if Path(path).name == "0001.png" or path == "0001.png":
                 raise OSError("simulated unlink failure")
-            return real_unlink(self_path, *args, **kwargs)
+            return real_unlink(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", flaky):
+        with mock.patch("os.unlink", flaky):
             result = cleanup(runs_root=self.root, apply=True)
         self.assertFalse(result["ok"])
         self.assertTrue(self.frame.is_file())
@@ -370,6 +371,39 @@ class CleanupSafety(unittest.TestCase):
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True)
         self.assertTrue(render.is_file())
+
+    def test_r2_only_mark_does_not_let_cleanup_delete_scratch(self):
+        mark_encoded(self.run, only="inventory")
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(self.frame.is_file())
+        self.assertEqual(load_manifest(self.run)["status"], "running")
+
+    def test_r3_hand_written_rollout_file_does_not_arm_auto_delete(self):
+        mark_encoded(self.run)
+        local = self._prove()
+        from pipeline.storage.config import load_config
+
+        cfg = dict(load_config())
+        cfg["final_video_delete_mode"] = "auto"
+        rollout = self.root.parent / "cleanup-rollout.json"
+        rollout.write_text('{"checksum_gate_passes": 2, "runs": ["a", "b"]}\n')
+        cleanup(runs_root=self.root, apply=True, config=cfg)
+        self.assertTrue(local.is_file())
+        self.assertEqual(verified_rollout(self.root, config=cfg)["checksum_gate_passes"], 1)
+
+    def test_r4_safe_delete_refuses_swapped_directory_symlink(self):
+        outside = Path(self.tmp.name) / "outside-frames"
+        outside.mkdir()
+        victim = outside / "0001.png"
+        victim.write_bytes(b"outside-frame")
+        frames = self.run / "frames"
+        frames.rename(self.run / "frames-real")
+        frames.symlink_to(outside, target_is_directory=True)
+        manifest = load_manifest(self.run)
+        with self.assertRaises(Exception):
+            safe_delete(frames / "0001.png", self.run, manifest)
+        self.assertEqual(victim.read_bytes(), b"outside-frame")
 
     def test_l1_hard_link_of_source_clip_is_kept(self):
         linked = self.run / "work.bin"

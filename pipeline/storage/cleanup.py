@@ -21,10 +21,12 @@ from pipeline.storage.paths import (
     contain_path,
     contain_run,
     default_runs_root,
+    exclusive_replace_bytes,
     is_protected,
     refuse_bot_box_root,
     refuse_symlink,
     same_file,
+    unlink_contained,
     validate_run_id,
 )
 
@@ -57,10 +59,33 @@ def rollout_path(runs_root):
 
 
 def load_rollout(runs_root):
+    """Read the rollout receipt. Cleanup must not trust this file."""
     path = rollout_path(runs_root)
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink() or not path.is_file():
         return {"checksum_gate_passes": 0, "runs": []}
     return json.loads(path.read_text())
+
+
+def verified_rollout(runs_root, config=None):
+    """Count real renders whose Drive proof still re-verifies. Ignore the receipt file."""
+    runs = []
+    for run_path in iter_run_dirs(runs_root):
+        try:
+            manifest = load_manifest(run_path)
+        except (OSError, ValueError, PathEscape):
+            continue
+        if not manifest.get("real_render"):
+            continue
+        if not proof_is_current(run_path, config=config):
+            continue
+        run_id = manifest.get("run_id")
+        try:
+            run_id = validate_run_id(run_id)
+        except ValueError:
+            continue
+        if run_id not in runs:
+            runs.append(run_id)
+    return {"checksum_gate_passes": len(runs), "runs": runs}
 
 
 def record_rollout_pass(runs_root, run_id, real_render=False):
@@ -73,7 +98,8 @@ def record_rollout_pass(runs_root, run_id, real_render=False):
         state["runs"].append(run_id)
         state["checksum_gate_passes"] = len(state["runs"])
         path = rollout_path(runs_root)
-        path.write_text(json.dumps(state, indent=1) + "\n")
+        payload = (json.dumps(state, indent=1) + "\n").encode()
+        exclusive_replace_bytes(path, payload, Path(runs_root).parent)
     return state
 
 
@@ -218,12 +244,9 @@ def safe_delete(path, run_path, manifest, live_targets=None):
     contain_path(path, run_path, allow_leaf_symlink=True)
     if live_targets and pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
         raise CleanupError(f"refusing to delete live symlink target: {path}")
-    if path.is_symlink():
-        path.unlink()
-        return
-    if path.is_dir():
+    if path.is_dir() and not path.is_symlink():
         raise CleanupError(f"refusing to recursively delete directory: {path}")
-    path.unlink()
+    unlink_contained(path, run_path, allow_leaf_symlink=True)
 
 
 def _authorize_root(runs_root, config=None, env=None):
@@ -390,7 +413,7 @@ def cleanup(
         runs_root = default_runs_root(config=cfg, env=env)
     else:
         runs_root = _authorize_root(runs_root, config=cfg, env=env)
-    rollout = load_rollout(runs_root)
+    rollout = verified_rollout(runs_root, config=cfg)
     targets = []
     if run_id:
         targets = [contain_run(runs_root, run_id)]
