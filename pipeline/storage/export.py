@@ -5,7 +5,12 @@ from pathlib import Path
 
 from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import load_manifest, record_file, save_manifest, stamp
-from pipeline.storage.paths import assert_inside_work_root, is_protected, same_file
+from pipeline.storage.paths import (
+    PathEscape,
+    contain_path,
+    is_protected,
+    same_file,
+)
 from pipeline.storage.workspace import locate_run
 
 
@@ -20,14 +25,22 @@ def _is_source_clip(path, manifest):
     return False
 
 
+def _contain_run_path(run_path):
+    run_path = Path(run_path)
+    if run_path.is_symlink():
+        raise PathEscape(f"run directory must not be a symlink: {run_path}")
+    contain_path(run_path, run_path.parent)
+    return run_path
+
+
 def export_final(run_path, final_path, filename=None):
     """Copy the final render into export/ and mark it ready for Drive upload.
 
     Source TeslaCam clips are refused. The original final file is left in place.
     """
-    run_path = Path(run_path)
+    run_path = _contain_run_path(run_path)
     final_path = Path(final_path)
-    if not final_path.is_file():
+    if not final_path.is_file() or final_path.is_symlink():
         raise ExportError(f"final render missing: {final_path}")
     if is_protected(final_path):
         raise ExportError(f"refusing to export a protected path: {final_path}")
@@ -37,14 +50,24 @@ def export_final(run_path, final_path, filename=None):
     if final_path.stat().st_size <= 0:
         raise ExportError("final render is empty")
     export_dir = run_path / "export"
+    if export_dir.is_symlink() or (export_dir.exists() and not export_dir.is_dir()):
+        raise PathEscape(f"export directory must be a real directory: {export_dir}")
+    contain_path(export_dir, run_path)
     export_dir.mkdir(exist_ok=True)
+    contain_path(export_dir, run_path)
     dest_name = filename or final_path.name
     if "/" in dest_name or dest_name in {".", ".."}:
         raise ExportError(f"invalid export filename: {dest_name!r}")
     dest = export_dir / dest_name
+    if dest.is_symlink() or dest.exists():
+        contain_path(dest, run_path)
+    else:
+        contain_path(dest, run_path)
+    if dest.is_symlink():
+        raise PathEscape(f"export destination must not be a symlink: {dest}")
     if final_path.resolve() != dest.resolve():
         shutil.copy2(final_path, dest)
-    assert_inside_work_root(dest, run_path)
+    contain_path(dest, run_path)
     hashes = file_hashes(dest)
     record = {
         "ready_for_drive": True,

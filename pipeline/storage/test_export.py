@@ -1,12 +1,14 @@
 """Export marks a synthetic final render ready for Drive. Temp dirs only."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from pipeline.storage.export import ExportError, export_final
+from pipeline.storage.export import ExportError, export_final, export_run
 from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import load_manifest
+from pipeline.storage.paths import PathEscape
 from pipeline.storage.workspace import prepare_run
 
 GB = 1024 ** 3
@@ -24,6 +26,7 @@ def ok_usage():
 
 class ExportFinal(unittest.TestCase):
     def setUp(self):
+        os.environ["RS_STORAGE_TEST"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "runs"
         self.footage = Path(self.tmp.name) / "clips"
@@ -75,6 +78,23 @@ class ExportFinal(unittest.TestCase):
             with self.assertRaises(ExportError):
                 export_final(self.run, self.final)
         self.assertTrue(self.final.is_file())
+
+    def test_h2_export_dir_symlink_does_not_overwrite_outside_file(self):
+        downloads = Path(self.tmp.name) / "Downloads"
+        downloads.mkdir()
+        precious = downloads / "final.mp4"
+        precious.write_bytes(b"precious-user-video")
+        (self.run / "export").symlink_to(downloads, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            export_final(self.run, self.final)
+        self.assertEqual(precious.read_bytes(), b"precious-user-video")
+        self.assertTrue(self.clip.is_file())
+
+    def test_h5_export_run_rejects_dotdot(self):
+        with self.assertRaises(ValueError):
+            export_run("../escaped", self.final, root=self.root)
+        escaped = Path(self.tmp.name) / "escaped"
+        self.assertFalse((escaped / "export" / "final.mp4").exists())
 
 
 if __name__ == "__main__":

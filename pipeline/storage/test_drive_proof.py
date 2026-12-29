@@ -1,14 +1,20 @@
 """Drive proof uses fake metadata. Never talks to Google Drive."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from pipeline.storage.config import load_config
-from pipeline.storage.drive_proof import DriveProofError, verify_drive_proof
+from pipeline.storage.drive_proof import (
+    DriveProofError,
+    prove_run,
+    reverify_stored_proof,
+    verify_drive_proof,
+)
 from pipeline.storage.export import export_final
 from pipeline.storage.hashes import file_hashes
-from pipeline.storage.manifest import load_manifest
+from pipeline.storage.manifest import load_manifest, save_manifest
 from pipeline.storage.workspace import prepare_run
 
 GB = 1024 ** 3
@@ -27,6 +33,7 @@ def ok_usage():
 
 class DriveProof(unittest.TestCase):
     def setUp(self):
+        os.environ["RS_STORAGE_TEST"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "runs"
         self.footage = Path(self.tmp.name) / "clips"
@@ -109,6 +116,35 @@ class DriveProof(unittest.TestCase):
         del metadata["md5Checksum"]
         with self.assertRaises(DriveProofError):
             verify_drive_proof(self.run, metadata)
+
+    def test_h3_missing_trashed_aborts(self):
+        metadata = self.meta()
+        del metadata["trashed"]
+        with self.assertRaises(DriveProofError):
+            verify_drive_proof(self.run, metadata)
+        self.assertTrue(self.local.is_file())
+        self.assertIsNone(load_manifest(self.run).get("drive_proof"))
+
+    def test_h4_reverify_rejects_tampered_local_file(self):
+        verify_drive_proof(self.run, self.meta(), config=self.cfg)
+        self.local.write_bytes(b"TAMPERED-AFTER-PROOF")
+        with self.assertRaises(DriveProofError):
+            reverify_stored_proof(self.run, config=self.cfg)
+        self.assertTrue(self.local.is_file())
+
+    def test_h4_forged_proof_flag_without_metadata_fails_reverify(self):
+        manifest = load_manifest(self.run)
+        manifest["drive_proof"] = {"forged": True}
+        manifest["status"] = "drive_verified"
+        save_manifest(self.run, manifest)
+        with self.assertRaises(DriveProofError):
+            reverify_stored_proof(self.run, config=self.cfg)
+        self.assertTrue(self.local.is_file())
+
+    def test_h5_prove_run_rejects_dotdot(self):
+        with self.assertRaises(ValueError):
+            prove_run("../demo", self.meta(), root=self.root)
+        self.assertTrue(self.local.is_file())
 
 
 if __name__ == "__main__":
