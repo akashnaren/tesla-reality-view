@@ -1004,19 +1004,21 @@ def _owner_pairs(labels):
     return sorted(pairs)
 
 
-# Low-frequency gain. Sigma is in export pixels. The field stays inside the
-# repeater feather band and does not blend or shift pixels.
+# Low-frequency gain. Sigma and the plateau are in export pixels. Full gain
+# stays within EXPOSURE_INNER of the seam, then a smoothstep reaches 1 at
+# the feather-band edge. The pass does not blend or shift pixels.
 EXPOSURE_SIGMA = 8.0
+EXPOSURE_INNER = 6.0
 
 
-def match_repeater_exposure(bgr, labels, obs, radius=16, sigma=EXPOSURE_SIGMA):
+def match_repeater_exposure(bgr, labels, obs, radius=16, sigma=EXPOSURE_SIGMA, inner=EXPOSURE_INNER):
     """Match repeater exposure with a smooth gain on repeater-owned pixels.
 
     Each owner pair is scored on its own cut. A back|back cut is left alone.
-    The gain is a blurred field inside the feather band, not a per-pixel fade
-    and not a global camera gain. The pass multiplies channels. It does not
-    blend another photograph or move pixels. Paint is unchanged. Repeater
-    alignment stays off.
+    The gain is full beside the seam and tapers to 1 at the feather-band edge.
+    The pass multiplies channels. It does not blend another photograph or move
+    pixels. Paint is unchanged, including paint owned by a non-repeater camera.
+    Repeater alignment stays off.
     """
     labels = np.asarray(labels)
     src = np.asarray(bgr)
@@ -1060,19 +1062,22 @@ def match_repeater_exposure(bgr, labels, obs, radius=16, sigma=EXPOSURE_SIGMA):
             sides.append((a, float(np.median(logy[near_b]) - np.median(logy[near_a]))))
         else:
             sides.append((b, float(np.median(logy[near_a]) - np.median(logy[near_b]))))
+        span = max(float(radius) - float(inner), 1e-3)
+        t = np.clip((dist - float(inner)) / span, 0, 1)
+        taper = (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
         for oid, delta in sides:
             gain = float(np.clip(np.exp(delta), 0.88, 1.12))
             if abs(gain - 1.0) < 0.005:
                 continue
             band = (labels == oid) & ~claimed & (dist <= radius)
-            weight = band.astype(np.float32)
-            # Normalize the blur so pixels outside the band do not pull the
-            # seam edge back toward a gain of 1.
+            weight = np.where(band, taper, 0).astype(np.float32)
+            # Blur the taper, not a flat mask. Dividing a blurred mask by the
+            # same blurred mask would make the gain constant across the band.
             num = cv.GaussianBlur(weight, (0, 0), float(sigma))
-            den = cv.GaussianBlur(weight, (0, 0), float(sigma))
-            field = np.divide(num, np.maximum(den, 1e-6))
+            den = cv.GaussianBlur(band.astype(np.float32), (0, 0), float(sigma))
+            field = np.divide(num, np.maximum(den, 1e-6)) * taper
             take = band & ~paint
-            scale[take] = 1.0 + (gain - 1.0) * field[take]
+            scale[take] = 1.0 + (gain - 1.0) * np.clip(field[take], 0, 1)
             claimed |= band
     out = src.astype(np.float32) * scale[..., None]
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)

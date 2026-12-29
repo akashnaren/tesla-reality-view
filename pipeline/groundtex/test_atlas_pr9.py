@@ -626,6 +626,29 @@ class SmoothRepeaterExposure(unittest.TestCase):
         gained_col = int(np.argmax(gained[10, :, 0]))
         self.assertEqual(gained_col, base_col)
 
+    def test_gain_profile_tapers_across_the_feather_band(self):
+        # A flat mask blurred and divided by the same blur is constant. The
+        # gain must instead fall toward 1 and reach 1 at the band edge.
+        bgr = np.full((40, 56, 3), 50, np.uint8)
+        bgr[:, 24:] = 70
+        labels = np.ones((40, 56), np.int32)
+        labels[:, 24:] = 2
+        obs = [dict(cam="front"), dict(cam="right_repeater")]
+        after = atlas.match_repeater_exposure(bgr, labels, obs)
+        scale = after[10, :, 0].astype(np.float32) / bgr[10, :, 0].astype(np.float32)
+        band = scale[24:41]
+        self.assertGreater(len(set(np.round(band, 3).tolist())), 4)
+        self.assertLess(float(band[0]), float(band[-1]) - 0.04)
+        self.assertAlmostEqual(float(scale[40]), 1.0, places=2)
+        self.assertAlmostEqual(float(scale[41]), 1.0, places=2)
+        self.assertLess(float(np.max(np.abs(np.diff(band)))), 0.03)
+        np.testing.assert_array_equal(after[:, :24], bgr[:, :24])
+        paint = bgr.copy()
+        paint[18:22, :] = 220
+        kept = atlas.match_repeater_exposure(paint, labels, obs)
+        np.testing.assert_array_equal(kept[18:22], paint[18:22])
+        np.testing.assert_array_equal(kept[:, :24], paint[:, :24])
+
     def test_neutralize_before_exposure_keeps_the_red_cast_mask(self):
         bgr = np.full((48, 64, 3), (40, 42, 44), np.uint8)
         bgr[:, 32:] = (28, 32, 62)
