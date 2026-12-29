@@ -24,23 +24,23 @@ from pipeline.heldout.evaluate import Context, View, paint
 ALIGN_CAMS = ("back", "left_repeater", "right_repeater")
 SEARCH = {
     "back": dict(
-        cx=(-28.0, -24.0, -20.0, -16.0, -12.0, -8.0, 8.0),
-        yaw=(-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, 1.0, 1.5),
-        roll=(-1.0, 1.0, 2.0),
+        cx=(-28.0, -24.0, -20.0, -16.0, -12.0, -8.0, -6.0, -4.0, -2.0, 2.0, 4.0, 6.0, 8.0),
+        yaw=(-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1.0, 1.5),
+        roll=(-1.0, -0.5, 0.5, 1.0, 2.0),
         median_drop=3.0,
         p90_drop=2.0,
     ),
     "left_repeater": dict(
-        cx=(-16.0, -12.0, -8.0, -4.0, 4.0, 8.0, 12.0),
-        yaw=(-2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
-        roll=(-1.5, -1.0, 1.0, 1.5),
+        cx=(-16.0, -12.0, -8.0, -4.0, -2.0, 2.0, 4.0, 8.0, 12.0),
+        yaw=(-2.0, -1.5, -1.0, -0.5, -0.25, 0.25, 0.5, 1.0, 1.5),
+        roll=(-1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
         median_drop=2.0,
         p90_drop=1.5,
     ),
     "right_repeater": dict(
-        cx=(-16.0, -12.0, -8.0, -4.0, 4.0, 8.0, 12.0),
-        yaw=(-2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
-        roll=(-1.5, -1.0, 1.0, 1.5),
+        cx=(-16.0, -12.0, -8.0, -4.0, -2.0, 2.0, 4.0, 8.0, 12.0),
+        yaw=(-2.0, -1.5, -1.0, -0.5, -0.25, 0.25, 0.5, 1.0, 1.5),
+        roll=(-1.5, -1.0, -0.5, 0.5, 1.0, 1.5),
         median_drop=2.0,
         p90_drop=1.5,
     ),
@@ -138,11 +138,13 @@ def align_camera(ctx, cam_name, rows, rig_path):
 
     best = dict(yaw=0.0, roll=0.0, cx=0.0)
     best_score = baseline
+    trials = []
 
     def consider(yaw, roll, cx):
         nonlocal best, best_score
         _apply(cam, base_T, base_p, yaw, roll, cx)
         scored = _score(ctx, rows, cam_name)
+        trials.append(dict(yaw=float(yaw), roll=float(roll), cx=float(cx), score=scored))
         print(
             cam_name,
             "align trial",
@@ -171,6 +173,9 @@ def align_camera(ctx, cam_name, rows, rig_path):
         baseline=baseline,
         selected=best if improved else dict(yaw=0.0, roll=0.0, cx=0.0),
         selected_score=best_score if improved else baseline,
+        best_trial=best,
+        best_trial_score=best_score,
+        trials=trials,
         applied=bool(improved),
     )
     if not improved:

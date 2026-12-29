@@ -509,6 +509,39 @@ def run(args):
     (args.out / "frames.json").write_text(json.dumps(rows, allow_nan=False))
     print(json.dumps({k: doc[k] for k in ("overall", "paint", "seams", "height")}, indent=1))
     print("banding", {k: v for k, v in doc["banding"].items() if k != "by_second"})
+    if getattr(args, "baseline", None):
+        base = json.loads(Path(args.baseline).read_text())
+        delta = baseline_delta(doc, base)
+        (args.out / "baseline-delta.json").write_text(json.dumps(delta, indent=1))
+        print("baseline", json.dumps(delta, indent=1))
+
+
+def _num(doc, *keys):
+    cur = doc
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur if isinstance(cur, (int, float)) else None
+
+
+def baseline_delta(doc, base):
+    """Same-machine deltas: this summary minus a baseline summary.json."""
+    pairs = {
+        "band_rms_pct": ("banding", "band_rms_pct"),
+        "band_rms_t0_pct": ("banding", "by_second", "0", "band_rms_pct"),
+        "seam_step_pct": ("seams", "step_pct"),
+        "seam_p90_pct": ("seams", "p90_pct"),
+        "paint_median_cm": ("paint", "all", "median_cm"),
+        "paint_p90_cm": ("paint", "all", "p90_cm"),
+        "paint_left_median_cm": ("paint", "left_repeater", "median_cm"),
+        "road_path_psnr": ("overall", "road_path", "psnr"),
+    }
+    out = {}
+    for name, path in pairs.items():
+        now, before = _num(doc, *path), _num(base, *path)
+        out[name] = dict(now=now, baseline=before, delta=None if now is None or before is None else round(now - before, 3))
+    return out
 
 
 if __name__ == "__main__":
@@ -521,4 +554,5 @@ if __name__ == "__main__":
                    help="built from pipeline/livemap/raster.cpp")
     p.add_argument("--panels", action="store_true", help="write photo | drawn | difference images (private)")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--baseline", type=Path, help="summary.json from the same machine, usually a main build")
     run(p.parse_args())

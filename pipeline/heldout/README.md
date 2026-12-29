@@ -10,8 +10,11 @@ export RS_HOLDOUT=2.5:0.5:2.25          # every 2.5 s, 0.5 s long, first block a
 PYTHONPATH=$PWD python pipeline/run/drive.py run CLIPS --name X --quality preview --rig stored
 cd work/drives/X/<key>
 python -m pipeline.heldout.evaluate --out /private/report
+python -m pipeline.heldout.evaluate --out /private/report --baseline /private/main-report/summary.json
 python -m pipeline.heldout.selftest     # no footage: checks the scores against injected errors
 ```
+
+Score `main` and the branch on the same Mac mini, with the same clips, rig mode and `RS_HOLDOUT`. Pass the main `summary.json` as `--baseline` so the delta is not a cloud-versus-Mac comparison.
 
 `RS_HOLDOUT` removes the blocks, for every camera at once, from the photometric fit, the ground splats and the
 atlas. Poses, masks and the rig still see those frames, so this scores appearance and surface geometry, not

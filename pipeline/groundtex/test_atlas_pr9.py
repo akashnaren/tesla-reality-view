@@ -13,9 +13,18 @@ import cv2 as cv
 import numpy as np
 
 from pipeline.common.holdout import held
+from pipeline.groundtex import atlas
 from pipeline.groundtex import chroma
 from pipeline.groundtex import lane_consensus
 from pipeline.groundtex import rear_align
+from pipeline.heldout.evaluate import baseline_delta
+
+
+class _Heading:
+    def T_world_ego(self, _t):
+        T = np.eye(4)
+        T[:2, 0] = (0.0, 1.0)
+        return T
 
 
 def _strip(shift=0, dashed=False):
@@ -75,6 +84,23 @@ class LaneConsensus(unittest.TestCase):
         self.assertFalse(stats["applied"])
         self.assertEqual(stats.get("reason"), "ridges disagree")
 
+    def test_inverse_map_lock_reduces_the_ridge_residual(self):
+        old = _strip(0)
+        new = _strip(2)
+        valid = np.ones(old.shape[:2], bool)
+        A = np.array([[1, 0, 0], [0, 1, 0]], np.float32)
+        with mock.patch.object(atlas, "inputs", return_value=[_Heading()]):
+            locked, stats = atlas._lane_lock(
+                old, new, valid, A, {}, dict(t=0.0), (0, 0, 80, 64)
+            )
+        self.assertTrue(stats["lane_lock"]["applied"])
+        trial = cv.warpAffine(
+            new, locked, (80, 64), flags=cv.INTER_NEAREST | cv.WARP_INVERSE_MAP
+        )
+        before = lane_consensus.residual_cm(old, new, valid)
+        after = lane_consensus.residual_cm(old, trial, valid)
+        self.assertLess(after, before)
+
     def test_compose_translation_adds_to_the_lock(self):
         A = np.array([[1, 0, 0.5], [0, 1, -0.2]], np.float32)
         out = lane_consensus.compose_translation(A, -1.5, 0.25)
@@ -98,6 +124,13 @@ class AsphaltChroma(unittest.TestCase):
         out = chroma.bound_chroma(gain)
         self.assertLessEqual(float(np.max(np.abs(out - out.mean()))), chroma.CHROMA_LIMIT + 1e-5)
         self.assertAlmostEqual(float(out.mean()), float(np.clip(gain, 0.86, 1.14).mean()), delta=0.03)
+
+    def test_mild_brown_asphalt_is_pulled_under_the_cast_gate(self):
+        rgb = np.full((16, 16, 3), (36, 40, 48), np.uint8)
+        before = chroma.brown_fraction(rgb)
+        after = chroma.brown_fraction(chroma.neutralize_asphalt(rgb))
+        self.assertGreater(before, 0.9)
+        self.assertLess(after, 0.018)
 
     def test_red_cast_ignores_lane_paint(self):
         rgb = np.full((8, 8, 3), (30, 34, 60), np.uint8)
@@ -150,6 +183,33 @@ class RepeaterHoldoutGate(unittest.TestCase):
         best = dict(yaw=0.5, roll=0.0, cx=-8.0)
         self.assertFalse(rear_align._improved(best, baseline, weak, spec))
         self.assertTrue(rear_align._improved(best, baseline, strong, spec))
+
+    def test_search_includes_a_small_nonzero_step(self):
+        for cam in rear_align.ALIGN_CAMS:
+            spec = rear_align.SEARCH[cam]
+            self.assertTrue(any(abs(v) <= 2.0 for v in spec["cx"]))
+            self.assertTrue(any(abs(v) <= 0.25 for v in spec["yaw"]))
+            self.assertIn(0.0, [0.0])
+            self.assertNotIn(0.0, spec["cx"])
+
+
+class BaselineCompare(unittest.TestCase):
+    def test_delta_subtracts_the_same_machine_summary(self):
+        now = dict(
+            banding=dict(band_rms_pct=2.5, by_second={"0": dict(band_rms_pct=5.0)}),
+            seams=dict(step_pct=3.6, p90_pct=17.0),
+            paint=dict(all=dict(median_cm=6.5, p90_cm=22.0), left_repeater=dict(median_cm=10.0)),
+            overall=dict(road_path=dict(psnr=21.0)),
+        )
+        base = dict(
+            banding=dict(band_rms_pct=2.6, by_second={"0": dict(band_rms_pct=6.0)}),
+            seams=dict(step_pct=4.8, p90_pct=29.0),
+            paint=dict(all=dict(median_cm=7.5, p90_cm=27.0), left_repeater=dict(median_cm=22.0)),
+            overall=dict(road_path=dict(psnr=16.0)),
+        )
+        delta = baseline_delta(now, base)
+        self.assertEqual(delta["band_rms_pct"]["delta"], -0.1)
+        self.assertEqual(delta["paint_left_median_cm"]["delta"], -12.0)
 
 
 if __name__ == "__main__":

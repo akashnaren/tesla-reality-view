@@ -534,7 +534,7 @@ def flat_samples(r):
     im = cv.GaussianBlur(image(c, n, True), (0, 0), 1.5)
     bgr = photo(r, uv, True, im).astype("f")[valid]
     rgb = bgr[:, ::-1]
-    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3) & ~chroma.red_cast_samples(bgr)
+    keep = (rgb.max(1) < 250) & (rgb.max(1) > 3)
     cell = (ix[valid].astype("i8") << 32) + iy[valid]
     return cell[keep], (uv[valid] / [cam.width, cam.height])[keep], np.log(rgb[keep] + 4)
 
@@ -634,7 +634,9 @@ def _lane_lock(old, rgb, valid, A, stats, row, box):
         stats = dict(stats)
         stats["lane_lock"] = lock
         return A, stats
-    candidate = lane_consensus.compose_translation(A, dx, dy)
+    # overlap_shift returns the canvas shift of the new strip. Registration A is
+    # an inverse map, so the translation added to A has the opposite sign.
+    candidate = lane_consensus.compose_translation(A, -dx, -dy)
     trial = cv.warpAffine(
         rgb, candidate, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP
     )
@@ -1057,8 +1059,9 @@ def integrate(canvas, obs, r, chunk):
             lo,
             hi,
         )
-        mixed = chroma.mix_dark_gain(0.82 * gain + 0.18, float(np.median(gray[valid])))
-        r["gain"] = chroma.bound_chroma(mixed).tolist()
+        # Keep the PR #8 luminance match. Dark-gain mixing toward 1 left the
+        # start of the drive unmatched and showed up as along-track bands.
+        r["gain"] = chroma.bound_chroma(0.82 * gain + 0.18).tolist()
         rgb = np.uint8(np.clip(rgb * np.array(r["gain"]) + 0.5, 0, 255))
     # Agreeing second observation also admits flat non-road regions. Semantic road
     # already carries the fitted ground prior or comes from the actual exposed pixels.

@@ -9,8 +9,9 @@ import cv2 as cv
 import numpy as np
 
 CHROMA_LIMIT = 0.055
-RED_DELTA = 10
+RED_DELTA = 6
 RED_MIN = 18
+RED_KEEP = 2
 PAINT_GRAY = 118
 ASPHALT_MIN = 12
 DARK_LUMA = 18
@@ -78,7 +79,7 @@ def neutralize_asphalt(bgr, valid=None):
         return out
     b, g, r, _gray = _channels(out)
     target = np.maximum(g, b)
-    pulled = np.minimum(r, target + RED_DELTA)
+    pulled = np.minimum(r, target + RED_KEEP)
     out[:, :, 2] = np.where(mask, pulled, r).astype(out.dtype)
     return out
 
