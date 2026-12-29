@@ -1,6 +1,5 @@
 """Mark the final render ready for Google Drive upload. Does not upload or delete."""
 
-import shutil
 from pathlib import Path
 
 from pipeline.storage.hashes import file_hashes
@@ -8,6 +7,7 @@ from pipeline.storage.manifest import load_manifest, record_file, save_manifest,
 from pipeline.storage.paths import (
     PathEscape,
     contain_path,
+    exclusive_replace_copy,
     is_protected,
     same_file,
 )
@@ -65,8 +65,10 @@ def export_final(run_path, final_path, filename=None):
         contain_path(dest, run_path)
     if dest.is_symlink():
         raise PathEscape(f"export destination must not be a symlink: {dest}")
-    if final_path.resolve() != dest.resolve():
-        shutil.copy2(final_path, dest)
+    if dest.exists() and same_file(final_path, dest):
+        contain_path(dest, run_path)
+    else:
+        exclusive_replace_copy(final_path, dest, run_path)
     contain_path(dest, run_path)
     hashes = file_hashes(dest)
     record = {

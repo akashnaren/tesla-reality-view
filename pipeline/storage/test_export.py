@@ -90,6 +90,29 @@ class ExportFinal(unittest.TestCase):
         self.assertEqual(precious.read_bytes(), b"precious-user-video")
         self.assertTrue(self.clip.is_file())
 
+    def test_r1_hard_linked_export_dest_does_not_overwrite_downloads(self):
+        downloads = Path(self.tmp.name) / "Downloads"
+        downloads.mkdir()
+        precious = downloads / "precious.mp4"
+        precious.write_bytes(b"precious-user-video")
+        export_dir = self.run / "export"
+        export_dir.mkdir()
+        dest = export_dir / "final.mp4"
+        os.link(precious, dest)
+        export_final(self.run, self.final)
+        self.assertEqual(precious.read_bytes(), b"precious-user-video")
+        self.assertEqual(dest.read_bytes(), b"final-render-bytes")
+        self.assertEqual(precious.stat().st_nlink, 1)
+
+    def test_r1_hard_linked_export_dest_does_not_overwrite_source_clip(self):
+        export_dir = self.run / "export"
+        export_dir.mkdir()
+        dest = export_dir / "final.mp4"
+        os.link(self.clip, dest)
+        export_final(self.run, self.final)
+        self.assertEqual(self.clip.read_bytes(), b"source-clip")
+        self.assertEqual(dest.read_bytes(), b"final-render-bytes")
+
     def test_h5_export_run_rejects_dotdot(self):
         with self.assertRaises(ValueError):
             export_run("../escaped", self.final, root=self.root)
