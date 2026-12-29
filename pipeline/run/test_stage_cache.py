@@ -63,6 +63,9 @@ class StageHashCache(unittest.TestCase):
                 RS_INSTALL=str(home),
                 PYTHONPATH=str(REPO),
                 RS_VIEWER_URL="http://127.0.0.1:9",
+                # The fixture is synthetic. The Mac render gate stays in force
+                # for real footage; this override is the test-only path.
+                RS_ALLOW_NON_MAC_RENDER="1",
             )
             self._seed(home, footage, env)
             first = self._resume(home, footage, env)

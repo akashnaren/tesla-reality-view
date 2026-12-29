@@ -257,7 +257,7 @@ def displacement(photo, drawn, valid, metres):
     return float(abs(axis @ [dx - reach, dy - reach]) * metres), float(score.max())
 
 
-def paint(ctx, view, metres=0.04, side=64):
+def paint(ctx, view, metres=0.04, side=64, keyed=False):
     """Marking displacement on 2.56 m road patches of one photograph."""
     C = ctx.rig[view.cam]
     road = (view.region["road_path"] | view.region["road_beside"]) & (view.reach < 18)
@@ -283,7 +283,11 @@ def paint(ctx, view, metres=0.04, side=64):
         found = displacement(grey(shot), grey(rgb), ok, metres)
         if found:
             lateral = ctx.path.query(xy.mean((0, 1)))[0]
-            out.append((found[0] * 100, "road_path" if lateral <= PATH_HALF else "road_beside"))
+            region = "road_path" if lateral <= PATH_HALF else "road_beside"
+            if keyed:
+                out.append((found[0] * 100, region, (int(view.n), int(i), int(j))))
+            else:
+                out.append((found[0] * 100, region))
     return out
 
 

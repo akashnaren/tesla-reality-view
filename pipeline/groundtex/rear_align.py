@@ -112,26 +112,83 @@ def _frames(state):
 MAIN_BACK = dict(yaw=0.0, roll=0.0, cx=8.0)
 
 
-def _score(ctx, rows, cam="back"):
-    cms = []
+# A candidate that loses a baseline patch is charged the baseline residual
+# plus this penalty, so dropping a hard patch cannot lower the cost.
+LOST_PATCH_CM = 8.0
+
+
+def split_align_rows(rows):
+    """Even sorted frames tune the pose. Odd frames only validate the choice."""
+    ordered = select_align_rows(rows)
+    return ordered[::2], ordered[1::2]
+
+
+def _measure(ctx, rows, cam="back"):
+    """Residuals keyed by (frame, ground patch)."""
     cv.setNumThreads(1)
     cv.setRNGSeed(ALIGN_SEED)
+    found = {}
     for row in select_align_rows(rows):
         view = View(ctx, cam, row["n"], row["t"])
-        cms.extend(cm for cm, _region in paint(ctx, view))
-    # Match main: a back score with fewer than 8 patches is not a score.
+        for cm, _region, key in paint(ctx, view, keyed=True):
+            found[tuple(key)] = float(cm)
+    return found
+
+
+def score_common(found, baseline_found, cam="back"):
+    """Score one candidate on the baseline patch keys.
+
+    A missing key keeps the baseline residual and adds LOST_PATCH_CM.
+    """
+    keys = sorted(baseline_found)
     need = 8 if cam == "back" else 4
-    if len(cms) < need:
+    if len(keys) < need:
         return None
-    values = np.asarray(cms, float)
+    residuals = []
+    lost = 0
+    for key in keys:
+        if key in found:
+            residuals.append(dict(frame=key[0], patch=[key[1], key[2]], cm=round(found[key], 3), lost=False))
+        else:
+            lost += 1
+            residuals.append(
+                dict(
+                    frame=key[0],
+                    patch=[key[1], key[2]],
+                    cm=round(baseline_found[key] + LOST_PATCH_CM, 3),
+                    lost=True,
+                )
+            )
+    values = np.asarray([row["cm"] for row in residuals], float)
     median = float(np.median(values))
     p90 = float(np.percentile(values, 90))
+    by_frame = {}
+    for row in residuals:
+        by_frame.setdefault(str(row["frame"]), []).append(row["cm"])
+    frames = {
+        frame: dict(
+            patches=len(cms),
+            median_cm=round(float(np.median(cms)), 2),
+            p90_cm=round(float(np.percentile(cms, 90)), 2),
+        )
+        for frame, cms in by_frame.items()
+    }
     return dict(
-        patches=len(cms),
+        patches=len(residuals),
+        lost=lost,
         median_cm=round(median, 2),
         p90_cm=round(p90, 2),
         cost=median + 0.70 * p90,
+        residuals=residuals,
+        frames=frames,
     )
+
+
+def _score(ctx, rows, cam="back", baseline_found=None):
+    found = _measure(ctx, rows, cam)
+    base = found if baseline_found is None else baseline_found
+    scored = score_common(found, base, cam)
+    return scored, found
 
 
 def _better(candidate, incumbent):
@@ -190,10 +247,20 @@ def align_camera(ctx, cam_name, rows, rig_path):
     cam = ctx.rig[cam_name]
     base_T = cam.T_ego_cam.copy()
     base_p = cam.params.copy()
-    baseline = _score(ctx, rows, cam_name)
+    tune_rows, validation_rows = split_align_rows(rows)
+    baseline, baseline_found = _score(ctx, tune_rows, cam_name)
     if baseline is None:
         return dict(applied=False, reason="paint was not readable", frames=len(rows), cam=cam_name)
-    print(cam_name, "align baseline", json.dumps(baseline), "frames", len(rows), flush=True)
+    print(
+        cam_name,
+        "align baseline",
+        json.dumps({k: baseline[k] for k in ("patches", "median_cm", "p90_cm", "cost")}),
+        "tune",
+        len(tune_rows),
+        "validation",
+        len(validation_rows),
+        flush=True,
+    )
 
     best = dict(yaw=0.0, roll=0.0, cx=0.0)
     best_score = baseline
@@ -202,13 +269,14 @@ def align_camera(ctx, cam_name, rows, rig_path):
     def consider(yaw, roll, cx):
         nonlocal best, best_score
         _apply(cam, base_T, base_p, yaw, roll, cx)
-        scored = _score(ctx, rows, cam_name)
+        scored, _found = _score(ctx, tune_rows, cam_name, baseline_found)
         trials.append(dict(yaw=float(yaw), roll=float(roll), cx=float(cx), score=scored))
+        summary = None if scored is None else {k: scored[k] for k in ("patches", "lost", "median_cm", "p90_cm", "cost")}
         print(
             cam_name,
             "align trial",
             dict(yaw=yaw, roll=roll, cx=cx),
-            json.dumps(scored),
+            json.dumps(summary),
             flush=True,
         )
         if _better(scored, best_score):
@@ -234,17 +302,39 @@ def align_camera(ctx, cam_name, rows, rig_path):
 
     _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
     gate = dict(spec, cam=cam_name)
-    improved = _improved(best, baseline, best_score, gate)
+    # Tune gate stays the round-7 rule: cost drop of at least 2, median not worse.
+    # The chosen pose is then scored on the odd frames, which did not pick it.
+    tune_ok = _improved(best, baseline, best_score, gate)
+    validation = None
+    validation_baseline = None
+    validation_ok = False
+    if tune_ok and validation_rows:
+        validation_baseline, validation_found = _score(ctx, validation_rows, cam_name)
+        if validation_baseline is not None:
+            _apply(cam, base_T, base_p, best["yaw"], best["roll"], best["cx"])
+            validation, _found = _score(ctx, validation_rows, cam_name, validation_found)
+            _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
+            validation_ok = (
+                validation is not None
+                and validation["cost"] < validation_baseline["cost"]
+                and validation["median_cm"] <= validation_baseline["median_cm"]
+            )
+    improved = bool(tune_ok and validation_ok)
     report = dict(
         cam=cam_name,
         frames=len(rows),
+        tune_frames=[int(row["n"]) for row in tune_rows],
+        validation_frames=[int(row["n"]) for row in validation_rows],
         baseline=baseline,
+        validation_baseline=validation_baseline,
+        validation_score=validation,
         selected=best if improved else dict(yaw=0.0, roll=0.0, cx=0.0),
         selected_score=best_score if improved else baseline,
         best_trial=best,
         best_trial_score=best_score,
         trials=trials,
         applied=bool(improved),
+        rule="tune cost drop >= 2 and median not worse; validation cost and median must improve",
     )
     if not improved:
         print(cam_name, "align kept the delivered rig", json.dumps(report), flush=True)

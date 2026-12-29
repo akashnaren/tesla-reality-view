@@ -291,6 +291,28 @@ class RepeaterHoldoutGate(unittest.TestCase):
         self.assertEqual(rear_align.ALIGN_SEED, 9)
         strided = rear_align.select_align_rows(rows, stride=2)
         self.assertEqual([row["n"] for row in strided], [2, 7])
+        tune, validation = rear_align.split_align_rows(rows)
+        self.assertEqual([row["n"] for row in tune], [2, 7])
+        self.assertEqual([row["n"] for row in validation], [5, 9])
+        self.assertFalse({row["n"] for row in tune} & {row["n"] for row in validation})
+
+    def test_common_patch_score_penalizes_a_lost_baseline_patch(self):
+        baseline = {(1, 0, 0): 4.0, (1, 1, 0): 6.0, (2, 0, 0): 5.0, (2, 1, 0): 7.0,
+                    (3, 0, 0): 4.5, (3, 1, 0): 5.5, (4, 0, 0): 6.5, (4, 1, 0): 3.5}
+        kept = dict(baseline)
+        lost = dict(baseline)
+        lost.pop((4, 1, 0))
+        kept_score = rear_align.score_common(kept, baseline)
+        lost_score = rear_align.score_common(lost, baseline)
+        self.assertEqual(kept_score["lost"], 0)
+        self.assertEqual(lost_score["lost"], 1)
+        self.assertGreater(lost_score["cost"], kept_score["cost"])
+        self.assertEqual(len(lost_score["residuals"]), len(baseline))
+        self.assertIn("4", lost_score["frames"])
+
+    def test_back_search_includes_cx_two_four_and_six(self):
+        for value in (2.0, 4.0, 6.0):
+            self.assertIn(value, rear_align.SEARCH["back"]["cx"])
 
     def test_unused_rows_skip_holdout_and_atlas_frames(self):
         rows = [
