@@ -317,6 +317,38 @@ class Workspace(unittest.TestCase):
         self.assertEqual(origins["notes.txt"], "unknown")
         self.assertTrue(notes.is_file())
 
+    def test_refresh_does_not_readopt_a_changed_file(self):
+        result = prepare_run(
+            "changed",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        run = result["path"]
+        frame = run / "frames" / "frame.png"
+        frame.parent.mkdir()
+        frame.write_bytes(b"generated")
+        refresh_manifest(run)
+        before = next(
+            entry for entry in load_manifest(run)["files"] if entry["path"] == "frames/frame.png"
+        )
+        frame.unlink()
+        frame.write_bytes(b"user replacement")
+        refresh_manifest(run)
+        after = next(
+            entry for entry in load_manifest(run)["files"] if entry["path"] == "frames/frame.png"
+        )
+        self.assertEqual(after.get("origin"), "unknown")
+        self.assertEqual(after.get("sha256"), before.get("sha256"))
+        self.assertEqual(frame.read_bytes(), b"user replacement")
+        refresh_manifest(run)
+        again = next(
+            entry for entry in load_manifest(run)["files"] if entry["path"] == "frames/frame.png"
+        )
+        self.assertEqual(again.get("origin"), "unknown")
+        self.assertEqual(again.get("sha256"), before.get("sha256"))
+
 
 if __name__ == "__main__":
     unittest.main()
