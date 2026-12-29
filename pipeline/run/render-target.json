@@ -10,5 +10,5 @@
   "source_clips": "never deleted",
   "work_root": "~/Library/Caches/tesla-reality-view/runs/<run_id>/",
   "work_root_status": "New runs write under this cache work root. Status still reads a leftover work/drives/<name> workspace if the cache run is absent.",
-  "disposal": "Cleanup lands in the storage stack. This workspace change deletes nothing."
+  "disposal": "Cleanup is dry-run by default. --apply deletes eligible scratch and intermediates inside the work root. Final-video deletion stays report-only for the first two checksum-gate renders. Source clips are never deleted."
 }

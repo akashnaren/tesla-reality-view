@@ -1,0 +1,351 @@
+"""Dispose of render working files inside the work root only.
+
+Dry-run is the default. Pass apply=True to delete eligible scratch and
+intermediates. Final-video deletion stays report-only until config says
+otherwise and two checksum-gate renders have passed. Source TeslaCam clips
+are never deleted.
+"""
+
+import json
+import os
+import time
+from pathlib import Path
+
+from pipeline.storage.config import load_config, work_root
+from pipeline.storage.manifest import MANIFEST_NAME, load_manifest, refresh_manifest
+from pipeline.storage.paths import (
+    PathEscape,
+    assert_inside_work_root,
+    is_protected,
+    refuse_bot_box_root,
+    same_file,
+)
+
+SCRATCH_KINDS = {"scratch", "frame", "intermediate"}
+CACHE_KINDS = {"mesh", "splat", "archive"}
+LOG_KINDS = {"log"}
+KEEP_NAMES = {MANIFEST_NAME, "manifest.json", "runner.lock"}
+ROLLOUT_NAME = "cleanup-rollout.json"
+
+
+class CleanupError(RuntimeError):
+    """Cleanup refused a delete or hit a partial failure."""
+
+
+def _now(now):
+    return time.time() if now is None else float(now)
+
+
+def _age_hours(mtime, now):
+    return max(0.0, (now - float(mtime or 0)) / 3600.0)
+
+
+def _age_days(mtime, now):
+    return _age_hours(mtime, now) / 24.0
+
+
+def rollout_path(runs_root):
+    return Path(runs_root).parent / ROLLOUT_NAME
+
+
+def load_rollout(runs_root):
+    path = rollout_path(runs_root)
+    if not path.is_file():
+        return {"checksum_gate_passes": 0, "runs": []}
+    return json.loads(path.read_text())
+
+
+def record_rollout_pass(runs_root, run_id):
+    state = load_rollout(runs_root)
+    if run_id not in state["runs"]:
+        state["runs"].append(run_id)
+        state["checksum_gate_passes"] = len(state["runs"])
+        path = rollout_path(runs_root)
+        path.write_text(json.dumps(state, indent=1) + "\n")
+    return state
+
+
+def _source_clips(manifest):
+    return [Path(p) for p in manifest.get("source_clips") or []]
+
+
+def is_source_clip(path, manifest):
+    for clip in _source_clips(manifest):
+        if same_file(path, clip):
+            return True
+        try:
+            if Path(path).resolve() == clip.resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def classify_action(entry, manifest, config, now, rollout):
+    kind = entry.get("kind") or "intermediate"
+    rel = entry.get("path") or ""
+    name = Path(rel).name
+    status = manifest.get("status") or ""
+    encoded = status in {"encoded", "ready_for_drive", "drive_verified"}
+    verified = bool(manifest.get("drive_proof"))
+    failed = status == "failed"
+    age_h = _age_hours(entry.get("mtime"), now)
+    age_d = _age_days(entry.get("mtime"), now)
+
+    if name in KEEP_NAMES or rel == MANIFEST_NAME:
+        if kind in LOG_KINDS or name == MANIFEST_NAME:
+            if age_d >= config["ttl_logs_days"]:
+                return "delete", "log older than 30 days"
+            return "keep", "run log or manifest retained"
+        return "keep", "runner receipt retained"
+
+    if kind == "final" or rel.startswith("export/"):
+        if not verified:
+            return "keep", "final video kept until Drive proof passes"
+        mode = config["final_video_delete_mode"]
+        needed = config["final_video_rollout_renders_required"]
+        passes = int(rollout.get("checksum_gate_passes") or 0)
+        if mode != "auto" or passes < needed:
+            return "report", "final video deletion is report-only for the rollout"
+        return "delete", "Drive proof passed and rollout allows final-video delete"
+
+    if kind in SCRATCH_KINDS:
+        if encoded:
+            return "delete", "scratch deleted after a clean encode"
+        if failed and age_h >= config["ttl_failed_scratch_hours"]:
+            return "delete", "failed-run scratch older than 24h"
+        if failed:
+            return "keep", "failed-run scratch retained for 24h"
+        return "keep", "run still in progress"
+
+    if kind in CACHE_KINDS:
+        if manifest.get("cache_intermediates"):
+            if age_h >= config["ttl_cached_intermediates_hours"]:
+                return "delete", "cached intermediate older than 72h"
+            return "keep", "cached intermediate within 72h TTL"
+        if verified:
+            return "delete", "intermediate deleted after Drive proof"
+        return "keep", "intermediate kept until Drive proof"
+
+    if kind in LOG_KINDS:
+        if age_d >= config["ttl_logs_days"]:
+            return "delete", "log older than 30 days"
+        return "keep", "log retained for 30 days"
+
+    return "keep", "unclassified file retained"
+
+
+def safe_delete(path, run_path, manifest):
+    path = Path(path)
+    run_path = Path(run_path)
+    if is_source_clip(path, manifest):
+        raise CleanupError(f"refusing to delete source clip: {path}")
+    if is_protected(path, extra=_source_clips(manifest)):
+        raise CleanupError(f"refusing to delete protected path: {path}")
+    assert_inside_work_root(path, run_path)
+    if path.is_symlink():
+        path.unlink()
+        return
+    if path.is_dir():
+        raise CleanupError(f"refusing to recursively delete directory: {path}")
+    path.unlink()
+
+
+def plan_run(run_path, config=None, now=None, rollout=None):
+    cfg = config or load_config()
+    run_path = Path(run_path)
+    refuse_bot_box_root(run_path, config=cfg)
+    manifest = load_manifest(run_path)
+    now = _now(now)
+    rollout = rollout or {"checksum_gate_passes": 0, "runs": []}
+    actions = []
+    for entry in manifest.get("files") or []:
+        rel = entry["path"]
+        path = run_path / rel
+        action, reason = classify_action(entry, manifest, cfg, now, rollout)
+        try:
+            if Path(rel).is_absolute() or ".." in Path(rel).parts:
+                raise PathEscape(f"manifest path escapes work root: {rel}")
+            assert_inside_work_root(path, run_path)
+            if is_source_clip(path, manifest):
+                action, reason = "keep", "source TeslaCam clip"
+        except PathEscape as exc:
+            action, reason = "refuse", str(exc)
+        actions.append(
+            {
+                "path": rel,
+                "kind": entry.get("kind"),
+                "action": action,
+                "reason": reason,
+                "bytes": entry.get("bytes") or 0,
+            }
+        )
+    if manifest.get("cache_intermediates"):
+        actions = _apply_lru(actions, cfg)
+    return {"run_id": manifest["run_id"], "run_path": str(run_path), "actions": actions}
+
+
+def _apply_lru(actions, config):
+    cap = int(config["cached_intermediates_lru_gb"] * (1024 ** 3))
+    cached = [
+        item
+        for item in actions
+        if item["kind"] in CACHE_KINDS and item["action"] == "keep"
+    ]
+    total = sum(item["bytes"] for item in cached)
+    if total <= cap:
+        return actions
+    # Oldest first: manifest order is refresh order; drop from the front.
+    overflow = total - cap
+    for item in cached:
+        if overflow <= 0:
+            break
+        item["action"] = "delete"
+        item["reason"] = "cached intermediates exceed 10 GB LRU cap"
+        overflow -= item["bytes"]
+    return actions
+
+
+def apply_plan(plan, apply=False):
+    run_path = Path(plan["run_path"])
+    manifest = load_manifest(run_path)
+    deleted = []
+    reported = []
+    kept = []
+    refused = []
+    failures = []
+    for item in plan["actions"]:
+        path = run_path / item["path"]
+        if item["action"] == "keep":
+            kept.append(item)
+            continue
+        if item["action"] == "report":
+            reported.append(item)
+            continue
+        if item["action"] == "refuse":
+            refused.append(item)
+            continue
+        if item["action"] != "delete":
+            kept.append(item)
+            continue
+        if not apply:
+            reported.append(dict(item, action="dry-run"))
+            continue
+        try:
+            if Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts:
+                raise PathEscape(f"manifest path escapes work root: {item['path']}")
+            if path.exists() or path.is_symlink():
+                safe_delete(path, run_path, manifest)
+            deleted.append(item)
+        except (OSError, PathEscape, CleanupError) as exc:
+            failures.append(dict(item, error=str(exc)))
+    if apply:
+        refresh_manifest(run_path)
+    result = {
+        "apply": apply,
+        "deleted": deleted,
+        "reported": reported,
+        "kept": kept,
+        "refused": refused,
+        "failures": failures,
+    }
+    if failures:
+        result["ok"] = False
+    else:
+        result["ok"] = True
+    return result
+
+
+def iter_run_dirs(runs_root):
+    runs_root = Path(runs_root)
+    refuse_bot_box_root(runs_root)
+    if not runs_root.is_dir():
+        return
+    for child in sorted(runs_root.iterdir()):
+        if child.name.startswith("."):
+            continue
+        if child.is_symlink():
+            continue
+        if (child / MANIFEST_NAME).is_file():
+            yield child
+
+
+def cleanup(
+    runs_root=None,
+    run_id=None,
+    apply=False,
+    config=None,
+    now=None,
+    env=None,
+):
+    cfg = config or load_config()
+    runs_root = Path(runs_root) if runs_root is not None else work_root(config=cfg, env=env)
+    refuse_bot_box_root(runs_root, config=cfg)
+    rollout = load_rollout(runs_root)
+    targets = []
+    if run_id:
+        targets = [runs_root / run_id]
+    else:
+        targets = list(iter_run_dirs(runs_root))
+    reports = []
+    ok = True
+    for run_path in targets:
+        if not (run_path / MANIFEST_NAME).is_file():
+            continue
+        plan = plan_run(run_path, config=cfg, now=now, rollout=rollout)
+        result = apply_plan(plan, apply=apply)
+        result["run_id"] = plan["run_id"]
+        reports.append(result)
+        if not result["ok"] or result["refused"]:
+            ok = False
+    weights = report_model_weights(cfg, now=now)
+    return {"ok": ok, "apply": apply, "runs": reports, "model_weights": weights}
+
+
+def prune_expired_failed_scratch(runs_root, apply=True, config=None, now=None):
+    """On disk-pressure warn, delete expired failed-run scratch inside the work root."""
+    cfg = config or load_config()
+    now = _now(now)
+    reports = []
+    for run_path in iter_run_dirs(runs_root):
+        manifest = load_manifest(run_path)
+        if manifest.get("status") != "failed":
+            continue
+        plan = plan_run(run_path, config=cfg, now=now)
+        plan["actions"] = [
+            item
+            for item in plan["actions"]
+            if item["kind"] in SCRATCH_KINDS
+        ]
+        reports.append(apply_plan(plan, apply=apply))
+    return reports
+
+
+def report_model_weights(config=None, now=None, weights_root=None):
+    """Weights live outside the work root, so this only reports. Size cap is unset."""
+    cfg = config or load_config()
+    now = _now(now)
+    report = {
+        "ttl_days": cfg["ttl_model_weights_days"],
+        "size_cap_bytes": cfg["model_weight_size_cap_bytes"],
+        "action": "report",
+        "reason": "model weights sit outside the work root; size cap is unset",
+        "candidates": [],
+    }
+    if weights_root is None:
+        return report
+    root = Path(weights_root)
+    if not root.exists():
+        return report
+    ttl = cfg["ttl_model_weights_days"]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not (Path(dirpath) / name).is_symlink()]
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                age = _age_days(path.stat().st_mtime, now)
+            except OSError:
+                continue
+            if age >= ttl:
+                report["candidates"].append({"path": str(path), "age_days": age})
+    return report

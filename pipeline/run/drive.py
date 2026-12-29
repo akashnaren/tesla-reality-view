@@ -40,6 +40,7 @@ from pipeline.common.render_target import require_render_host
 from pipeline.storage.config import cache_home, load_config as load_storage_config
 from pipeline.storage.disk import DiskPressureStop
 from pipeline.storage.manifest import refresh_manifest
+from pipeline.storage.cleanup import prune_expired_failed_scratch
 from pipeline.storage.paths import (
     iter_files_nofollow,
     safe_append,
@@ -532,6 +533,7 @@ def run(a):
             "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
             flush=True,
         )
+        prune_expired_failed_scratch(prepared["runs_root"], apply=True)
     base = prepared["path"]
     p = base / "manifest.json"
     params = dict(footage=str(src), window=a.window, name=a.name)
