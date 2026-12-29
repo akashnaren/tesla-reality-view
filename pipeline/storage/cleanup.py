@@ -269,6 +269,14 @@ def runner_lock_held(run_path, config=None, now=None):
     return age_h < ttl
 
 
+def _generation_jpeg(relative):
+    """True for an extracted JPEG stored under a generation workspace."""
+    rel = str(relative).replace("\\", "/")
+    if not (rel.startswith(".generations/") or "/.generations/" in f"/{rel}"):
+        return False
+    return Path(rel).suffix.lower() in {".jpg", ".jpeg"}
+
+
 def pipeline_owned(relative):
     """True when the path sits in a directory the render pipeline writes."""
     parts = Path(relative).parts
@@ -336,6 +344,19 @@ def classify_action(
 
     if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
         return "keep", "published scene retained"
+
+    if _generation_jpeg(rel) and kind == "frame":
+        if locked:
+            return "keep", "runner.lock is present"
+        if failed and age_h >= config["ttl_failed_scratch_hours"]:
+            return "delete", "failed-run frame older than 24h"
+        if failed:
+            return "keep", "failed-run frame retained for 24h"
+        if encoded and verified:
+            return "delete", "extracted frame deleted after verified export"
+        if encoded:
+            return "keep", "extracted frame kept until Drive proof"
+        return "keep", "run still in progress"
 
     if kind not in RETAINED_KINDS and (
         rel.startswith(".generations/") or "/.generations/" in f"/{rel}"
