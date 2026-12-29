@@ -2,7 +2,7 @@
 
 **Render on your Mac.** The Mac mini is the default and only render target. `pipeline/run/drive.py` refuses to run off macOS and Apple Silicon unless `--allow-non-mac-render` is passed for unit tests on synthetic fixtures. Cloud machines and CI build and unit-test; they do not render real footage.
 
-The finished render is uploaded to Google Drive. Render working files live under `~/Library/Caches/tesla-reality-view/runs/<run_id>/`. Each run writes `run-manifest.json` listing every temp file created there. Disk pressure is checked before a run: 80% used or under 40 GB free warns; 85% used, under 20 GB free, or estimated working space over half of free space refuses the render. This change deletes nothing. Source TeslaCam clips are never deleted. Do not commit render artifacts.
+The finished render is uploaded to Google Drive. Render working files live under `~/Library/Caches/tesla-reality-view/runs/<run_id>/`. Each run writes `run-manifest.json` listing every temp file created there. Disk pressure is checked before a run: 80% used or under 40 GB free warns; 85% used, under 20 GB free, or estimated working space over half of free space refuses the render. Run ids and paths fail closed: `..` and symlink run directories are refused, and a non-default `RS_WORK_ROOT` is allowed only with `RS_STORAGE_TEST=1`. This change deletes nothing. Source TeslaCam clips are never deleted. Do not commit render artifacts.
 
 4-camera 3D Gaussian Splatting from Tesla Dashcam footage, running end to end on Apple Silicon.
 

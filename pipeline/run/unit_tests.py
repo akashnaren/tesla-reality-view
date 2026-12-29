@@ -3,12 +3,14 @@
     python -m pipeline.run.unit_tests
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PY = sys.executable
+os.environ["RS_STORAGE_TEST"] = "1"
 
 COMMANDS = [
     [PY, "-m", "pipeline.common.test_render_target"],
@@ -29,7 +31,7 @@ def main():
     failed = []
     for cmd in COMMANDS:
         print("$", " ".join(cmd), flush=True)
-        result = subprocess.run(cmd, cwd=REPO)
+        result = subprocess.run(cmd, cwd=REPO, env=os.environ.copy())
         if result.returncode != 0:
             failed.append((cmd, result.returncode))
     if failed:

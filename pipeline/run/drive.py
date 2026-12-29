@@ -40,7 +40,13 @@ from pipeline.common.render_target import require_render_host
 from pipeline.storage.config import cache_home, load_config as load_storage_config
 from pipeline.storage.disk import DiskPressureStop
 from pipeline.storage.manifest import refresh_manifest
-from pipeline.storage.workspace import locate_run, mark_failed, prepare_run
+from pipeline.storage.paths import iter_files_nofollow
+from pipeline.storage.workspace import (
+    locate_run,
+    mark_encoded,
+    mark_failed,
+    resume_base,
+)
 PREVIEW = [
     "inventory",
     "ingest",
@@ -499,11 +505,17 @@ def run(a):
         raise ValueError(
             "unit-test renders must set RS_WORK_ROOT to a temporary directory"
         )
+    if os.getenv(storage_cfg["work_root_env"]) and not os.getenv("RS_STORAGE_TEST"):
+        raise ValueError(
+            "RS_WORK_ROOT override requires RS_STORAGE_TEST=1 (unit tests only)"
+        )
     py = HOME / ".venv/bin/python"
     if not py.exists():
         raise ValueError(f"Studio installation not found: {py}")
     try:
-        prepared = prepare_run(a.name, footage=src, config=storage_cfg)
+        prepared = resume_base(
+            a.name, footage=src, config=storage_cfg, legacy_home=HOME
+        )
     except DiskPressureStop as exc:
         raise ValueError(f"disk pressure hard stop: {exc}") from exc
     if prepared["disk"]["level"] == "warn":
@@ -517,7 +529,7 @@ def run(a):
     raw = digest(
         [
             (str(q.relative_to(src)), q.stat().st_size, q.stat().st_mtime_ns)
-            for q in sorted(src.rglob("*.mp4"))
+            for q in sorted(iter_files_nofollow(src, suffix=".mp4"))
         ]
     )
     clock_path = src / "window-clock.json"
@@ -535,7 +547,8 @@ def run(a):
         _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who)
     except BaseException:
         mark_failed(base)
-        refresh_manifest(base)
+        if (base / "run-manifest.json").is_file():
+            refresh_manifest(base)
         raise
 
 
@@ -841,14 +854,17 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                     duration_s=round(time.monotonic() - start, 3) if start else 0,
                 )
                 dump(p, m)
-                refresh_manifest(base)
+                if (base / "run-manifest.json").is_file():
+                    refresh_manifest(base)
             if a.only == k:
                 break
         if a.quality == "full" and a.only not in PREVIEW:
             from progressive import advance
 
             advance(base, root, env, m, p, runner_lease, a, clip_select)
-        refresh_manifest(base)
+        mark_encoded(base)
+        if (base / "run-manifest.json").is_file():
+            refresh_manifest(base)
         if m.get("viewer"):
             print(m["viewer"])
 

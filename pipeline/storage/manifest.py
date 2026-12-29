@@ -5,7 +5,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pipeline.storage.paths import PathEscape, assert_inside_work_root, is_under
+from pipeline.storage.paths import PathEscape, contain_path, is_under
 
 MANIFEST_NAME = "run-manifest.json"
 SKIP_DIR_NAMES = {".generations"}
@@ -77,7 +77,13 @@ def classify_kind(relative):
     suffix = Path(rel).suffix.lower()
     if rel == MANIFEST_NAME or rel.endswith(".log") or "/logs/" in f"/{rel}":
         return "log"
+    if rel.startswith("releases/") or "/releases/" in f"/{rel}":
+        return "published"
     if rel.startswith("export/") or name in {"final.mp4", "final.mov"}:
+        return "final"
+    if suffix in {".mp4", ".mov"}:
+        if "clip" in rel or rel.startswith("clips/") or "/clips/" in f"/{rel}":
+            return "scratch"
         return "final"
     if suffix in {".png", ".jpg", ".jpeg", ".exr", ".webp"}:
         return "frame"
@@ -87,9 +93,7 @@ def classify_kind(relative):
         return "splat"
     if suffix in {".zip", ".tar", ".tgz", ".gz"}:
         return "archive"
-    if "clip" in rel or suffix == ".mp4":
-        if suffix == ".mp4" and "export" not in rel:
-            return "scratch"
+    if "clip" in rel:
         return "scratch"
     return "intermediate"
 
@@ -97,7 +101,7 @@ def classify_kind(relative):
 def record_file(run_path, file_path, kind=None, manifest=None):
     run_path = Path(run_path)
     file_path = Path(file_path)
-    assert_inside_work_root(file_path, run_path)
+    contain_path(file_path, run_path, allow_leaf_symlink=True)
     manifest = manifest if manifest is not None else load_manifest(run_path)
     rel = str(file_path.relative_to(run_path))
     kind = kind or classify_kind(rel)
@@ -127,7 +131,7 @@ def iter_temp_files(run_path):
             if path.is_symlink() and not is_under(path, run_path):
                 continue
             try:
-                assert_inside_work_root(path, run_path)
+                contain_path(path, run_path, allow_leaf_symlink=True)
             except PathEscape:
                 continue
             yield path

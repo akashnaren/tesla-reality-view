@@ -1,5 +1,6 @@
 """Path-escape and work-root guards. Temp dirs only."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,14 +8,19 @@ from pathlib import Path
 from pipeline.storage.paths import (
     PathEscape,
     assert_inside_work_root,
+    authorize_runs_root,
+    contain_path,
+    contain_run,
     is_protected,
     refuse_bot_box_root,
     run_dir,
+    validate_run_id,
 )
 
 
 class PathGuards(unittest.TestCase):
     def setUp(self):
+        os.environ["RS_STORAGE_TEST"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "runs"
         self.root.mkdir()
@@ -27,7 +33,7 @@ class PathGuards(unittest.TestCase):
     def test_file_inside_root_is_allowed(self):
         target = self.run / "frame.png"
         target.write_bytes(b"png")
-        self.assertEqual(assert_inside_work_root(target, self.run), target.resolve())
+        self.assertEqual(assert_inside_work_root(target, self.run), Path(os.path.abspath(target)))
 
     def test_parent_escape_is_refused(self):
         outside = Path(self.tmp.name) / "outside.txt"
@@ -36,13 +42,17 @@ class PathGuards(unittest.TestCase):
         with self.assertRaises(PathEscape):
             assert_inside_work_root(sneaky, self.run)
 
-    def test_symlink_to_outside_file_is_a_link_inside_root(self):
+    def test_symlink_to_outside_file_is_refused_unless_leaf_unlink(self):
         outside = Path(self.tmp.name) / "secret.mp4"
         outside.write_bytes(b"clip")
         link = self.run / "alias.mp4"
         link.symlink_to(outside)
-        # The link inode lives in the run dir; containment of the link succeeds.
-        self.assertEqual(assert_inside_work_root(link, self.run), link)
+        with self.assertRaises(PathEscape):
+            contain_path(link, self.run)
+        self.assertEqual(
+            contain_path(link, self.run, allow_leaf_symlink=True),
+            Path(os.path.abspath(link)),
+        )
         self.assertTrue(outside.is_file())
 
     def test_symlink_directory_escape_is_refused_for_real_files(self):
@@ -71,10 +81,30 @@ class PathGuards(unittest.TestCase):
             run_dir("../etc", root=self.root)
         with self.assertRaises(ValueError):
             run_dir("a/b", root=self.root)
+        with self.assertRaises(ValueError):
+            validate_run_id("..")
+        with self.assertRaises(ValueError):
+            contain_run(self.root, "../victim")
 
     def test_absolute_outside_path_is_refused(self):
         with self.assertRaises(PathEscape):
             assert_inside_work_root("/etc/passwd", self.run)
+
+    def test_symlinked_run_dir_is_refused(self):
+        outside = Path(self.tmp.name) / "outside-workspace"
+        outside.mkdir()
+        linked = self.root / "linked"
+        linked.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            contain_run(self.root, "linked")
+
+    def test_non_default_work_root_requires_storage_test_flag(self):
+        with self.assertRaises(PathEscape):
+            authorize_runs_root(self.root, env={})
+        self.assertEqual(
+            authorize_runs_root(self.root, env={"RS_STORAGE_TEST": "1"}),
+            self.root,
+        )
 
 
 if __name__ == "__main__":

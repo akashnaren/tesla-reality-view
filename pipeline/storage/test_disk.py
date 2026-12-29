@@ -1,5 +1,6 @@
 """Disk-pressure thresholds from the storage spec. Injected usage only."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,7 @@ def usage(used_pct, free_gb, total_gb=200):
 
 class DiskPressure(unittest.TestCase):
     def setUp(self):
+        os.environ["RS_STORAGE_TEST"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name)
         self.cfg = load_config()

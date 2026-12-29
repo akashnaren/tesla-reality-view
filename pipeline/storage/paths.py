@@ -1,9 +1,13 @@
-"""Path guards for the render work root. Deletion never follows a symlink out."""
+"""Path guards for the render work root. Fail closed: no `..`, no symlinks."""
 
 import os
+import re
 from pathlib import Path
 
 from pipeline.storage.config import expand_user_path, load_config, work_root
+
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+STORAGE_TEST_ENV = "RS_STORAGE_TEST"
 
 
 class PathEscape(ValueError):
@@ -18,47 +22,112 @@ def _is_relative_to(path, root):
         return False
 
 
+def abspath(path):
+    """Absolute path that does not follow symlinks."""
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def validate_run_id(run_id):
+    text = "" if run_id is None else str(run_id)
+    if not RUN_ID_RE.fullmatch(text):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    if ".." in text or "/" in text or "\\" in text:
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    return text
+
+
+def storage_test_enabled(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(STORAGE_TEST_ENV, "")).strip().lower() in {"1", "true", "yes"}
+
+
+def refuse_symlink(path, label="path"):
+    path = Path(path)
+    if path.is_symlink():
+        raise PathEscape(f"{label} must not be a symlink: {path}")
+    return path
+
+
+def contain_path(path, root, *, allow_leaf_symlink=False):
+    """Shared containment check for every run path.
+
+    Uses lexical absolute paths. Refuses `..`, a symlink root, and any symlink
+    component. A leaf file symlink is allowed only when the caller will unlink
+    the link itself and never follow it.
+    """
+    root = Path(root)
+    path = Path(path)
+    if ".." in path.parts:
+        raise PathEscape(f"path contains '..': {path}")
+    refuse_symlink(root, "work root")
+    root_abs = abspath(root)
+    path_abs = abspath(path)
+    if path_abs != root_abs and not _is_relative_to(path_abs, root_abs):
+        raise PathEscape(f"path escapes work root: {path}")
+    current = root_abs
+    if path_abs == root_abs:
+        return path_abs
+    for part in path_abs.relative_to(root_abs).parts:
+        current = current / part
+        if current.is_symlink():
+            if allow_leaf_symlink and current == path_abs:
+                return current
+            raise PathEscape(f"symlink component refused: {current}")
+    return path_abs
+
+
+def contain_run(runs_root, run_id):
+    """Return runs/<run_id> after validating the id and refusing a symlink run dir."""
+    run_id = validate_run_id(run_id)
+    runs_root = Path(runs_root)
+    refuse_bot_box_root(runs_root)
+    refuse_symlink(runs_root, "runs root")
+    path = runs_root / run_id
+    if path.is_symlink():
+        raise PathEscape(f"run directory must not be a symlink: {path}")
+    if path.exists():
+        contain_path(path, runs_root)
+        if not path.is_dir():
+            raise PathEscape(f"run path is not a directory: {path}")
+    return path
+
+
+def authorize_runs_root(root, config=None, env=None):
+    """Allow the default Mac cache root, or a temp override only for unit tests."""
+    cfg = config or load_config()
+    env = os.environ if env is None else env
+    root = Path(root)
+    refuse_bot_box_root(root, config=cfg)
+    refuse_symlink(root, "runs root")
+    default = expand_user_path(cfg["work_root"])
+    if abspath(root) == abspath(default):
+        return root
+    if storage_test_enabled(env):
+        return root
+    raise PathEscape(
+        "non-default work root requires RS_STORAGE_TEST=1 (unit tests only)"
+    )
+
+
 def resolved_root(root):
     root = Path(root)
+    refuse_symlink(root, "work root")
     if not root.exists():
         root.mkdir(parents=True, exist_ok=True)
-    return root.resolve()
+    refuse_symlink(root, "work root")
+    return abspath(root)
 
 
 def is_under(path, root):
-    path = Path(path)
-    root = Path(root).resolve()
-    if path.is_symlink():
-        parent = path.parent.resolve()
-        return _is_relative_to(parent, root) or parent == root
     try:
-        resolved = path.resolve()
-    except OSError:
+        contain_path(path, root, allow_leaf_symlink=True)
+        return True
+    except (PathEscape, ValueError, OSError):
         return False
-    return _is_relative_to(resolved, root) or resolved == root
 
 
-def assert_inside_work_root(path, root):
-    """Refuse a path whose real location is outside the work root.
-
-    A symlink is allowed only when the link inode itself lives inside the root.
-    The target is not followed for the containment check of the link, so a later
-    unlink removes the link and never the target.
-    """
-    path = Path(path)
-    root_r = resolved_root(root)
-    if path.is_symlink():
-        parent = path.parent.resolve()
-        if not (_is_relative_to(parent, root_r) or parent == root_r):
-            raise PathEscape(f"symlink escapes work root: {path}")
-        return path
-    try:
-        resolved = path.resolve()
-    except OSError as exc:
-        raise PathEscape(f"unreadable path: {path}") from exc
-    if not (_is_relative_to(resolved, root_r) or resolved == root_r):
-        raise PathEscape(f"path escapes work root: {path} -> {resolved}")
-    return resolved
+def assert_inside_work_root(path, root, *, allow_leaf_symlink=False):
+    return contain_path(path, root, allow_leaf_symlink=allow_leaf_symlink)
 
 
 def protected_prefixes(config=None, extra=None):
@@ -108,21 +177,44 @@ def refuse_bot_box_root(root, config=None):
 
 def default_runs_root(config=None, env=None):
     root = work_root(config=config, env=env)
-    refuse_bot_box_root(root, config=config)
-    return root
+    return authorize_runs_root(root, config=config, env=env)
 
 
 def run_dir(run_id, config=None, env=None, root=None):
-    if not run_id or "/" in run_id or run_id in {".", ".."}:
-        raise ValueError(f"invalid run_id: {run_id!r}")
     base = Path(root) if root is not None else default_runs_root(config=config, env=env)
-    refuse_bot_box_root(base, config=config)
-    path = base / run_id
-    return path
+    if root is not None:
+        authorize_runs_root(base, config=config, env=env)
+    return contain_run(base, run_id)
 
 
 def same_file(a, b):
     try:
-        return Path(a).resolve() == Path(b).resolve()
+        sa = Path(a).stat()
+        sb = Path(b).stat()
+        return (sa.st_ino, sa.st_dev) == (sb.st_ino, sb.st_dev)
     except OSError:
-        return os.path.normpath(str(a)) == os.path.normpath(str(b))
+        try:
+            return Path(a).resolve() == Path(b).resolve()
+        except OSError:
+            return os.path.normpath(str(a)) == os.path.normpath(str(b))
+
+
+def iter_files_nofollow(root, suffix=None):
+    root = Path(root)
+    if not root.exists() or root.is_symlink():
+        return
+    if root.is_file():
+        if suffix is None or root.suffix.lower() == suffix:
+            yield root
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames if not (current / name).is_symlink()
+        ]
+        for name in filenames:
+            path = current / name
+            if path.is_symlink():
+                continue
+            if suffix is None or path.suffix.lower() == suffix:
+                yield path

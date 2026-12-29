@@ -1,10 +1,10 @@
 """Disk-pressure check before each render. Tests inject usage; no real Drive."""
 
-import os
 import shutil
 from pathlib import Path
 
 from pipeline.storage.config import load_config
+from pipeline.storage.paths import iter_files_nofollow
 
 GB = 1024 ** 3
 
@@ -29,12 +29,11 @@ def source_bytes(footage):
     footage = Path(footage)
     if not footage.exists():
         return 0
-    if footage.is_file():
+    if footage.is_file() and not footage.is_symlink():
         return footage.stat().st_size
     total = 0
-    for path in footage.rglob("*"):
-        if path.is_file() and path.suffix.lower() == ".mp4":
-            total += path.stat().st_size
+    for path in iter_files_nofollow(footage, suffix=".mp4"):
+        total += path.stat().st_size
     return total
 
 

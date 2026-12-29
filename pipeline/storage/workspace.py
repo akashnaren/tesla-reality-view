@@ -11,7 +11,14 @@ from pipeline.storage.manifest import (
     refresh_manifest,
     save_manifest,
 )
-from pipeline.storage.paths import default_runs_root, run_dir
+from pipeline.storage.paths import (
+    PathEscape,
+    authorize_runs_root,
+    contain_run,
+    default_runs_root,
+    iter_files_nofollow,
+    validate_run_id,
+)
 
 
 INDEX_NAME = "by-name.json"
@@ -36,9 +43,17 @@ def write_index(root, index):
 
 def source_clip_paths(footage):
     footage = Path(footage)
-    if footage.is_file():
+    if footage.is_file() and not footage.is_symlink():
         return [footage]
-    return sorted(p for p in footage.rglob("*.mp4") if p.is_file())
+    return sorted(iter_files_nofollow(footage, suffix=".mp4"))
+
+
+def _runs_root(config=None, env=None, root=None):
+    if root is not None:
+        runs = Path(root)
+        authorize_runs_root(runs, config=config, env=env)
+        return runs
+    return default_runs_root(config=config, env=env)
 
 
 def prepare_run(
@@ -52,8 +67,10 @@ def prepare_run(
 ):
     """Disk-check, create runs/<run_id>/, and write the temp-file manifest."""
     cfg = config or load_config()
-    runs = Path(root) if root is not None else default_runs_root(config=cfg, env=env)
+    run_id = validate_run_id(run_id)
+    runs = _runs_root(config=cfg, env=env, root=root)
     runs.mkdir(parents=True, exist_ok=True)
+    authorize_runs_root(runs, config=cfg, env=env)
     pressure = check_disk_pressure(
         runs,
         footage=footage,
@@ -61,8 +78,11 @@ def prepare_run(
         usage=usage,
         estimated_working_space=estimated_working_space,
     )
-    path = run_dir(run_id, config=cfg, env=env, root=runs)
+    path = contain_run(runs, run_id)
+    if path.is_symlink():
+        raise PathEscape(f"run directory must not be a symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
+    contain_run(runs, run_id)
     (path / "logs").mkdir(exist_ok=True)
     clips = source_clip_paths(footage) if footage else []
     if manifest_exists(path):
@@ -91,29 +111,94 @@ def prepare_run(
 
 
 def manifest_exists(run_path):
-    return (Path(run_path) / "run-manifest.json").is_file()
+    path = Path(run_path)
+    if path.is_symlink():
+        return False
+    return (path / "run-manifest.json").is_file()
 
 
 def locate_run(name, config=None, env=None, root=None, legacy_home=None):
     """Find a run by drive name. Prefer the cache work root, then legacy work/drives."""
-    runs = Path(root) if root is not None else default_runs_root(config=config, env=env)
-    candidate = runs / name
-    if (candidate / "manifest.json").is_file() or (candidate / "run-manifest.json").is_file():
+    name = validate_run_id(name)
+    runs = _runs_root(config=config, env=env, root=root)
+    candidate = contain_run(runs, name)
+    if candidate.is_dir() and (
+        (candidate / "manifest.json").is_file()
+        or (candidate / "run-manifest.json").is_file()
+    ):
         return candidate
     if legacy_home is not None:
-        legacy = Path(legacy_home) / "work/drives" / name
+        legacy_base = Path(legacy_home) / "work/drives"
+        legacy = legacy_base / name
+        if legacy.is_symlink():
+            raise PathEscape(f"legacy run directory must not be a symlink: {legacy}")
         if (legacy / "manifest.json").is_file():
             return legacy
     raise FileNotFoundError(f"no run workspace for {name}")
 
 
+def resume_base(name, footage=None, config=None, env=None, root=None, legacy_home=None,
+                usage=None, estimated_working_space=None):
+    """Resume a cache run, or a leftover work/drives run, otherwise create a cache run."""
+    name = validate_run_id(name)
+    try:
+        existing = locate_run(
+            name, config=config, env=env, root=root, legacy_home=legacy_home
+        )
+    except FileNotFoundError:
+        existing = None
+    runs = _runs_root(config=config, env=env, root=root)
+    cache = contain_run(runs, name)
+    if existing is not None and existing == cache:
+        return prepare_run(
+            name,
+            footage=footage,
+            config=config,
+            env=env,
+            root=root,
+            usage=usage,
+            estimated_working_space=estimated_working_space,
+        )
+    if existing is not None:
+        pressure = check_disk_pressure(
+            existing,
+            footage=footage,
+            config=config,
+            usage=usage,
+            estimated_working_space=estimated_working_space,
+        )
+        return {
+            "run_id": name,
+            "path": existing,
+            "runs_root": runs,
+            "cache_home": cache_home(config=config, env=env) if root is None else runs.parent,
+            "disk": pressure,
+            "manifest": None,
+            "legacy": True,
+        }
+    return prepare_run(
+        name,
+        footage=footage,
+        config=config,
+        env=env,
+        root=root,
+        usage=usage,
+        estimated_working_space=estimated_working_space,
+    )
+
+
 def mark_failed(run_path):
+    if not manifest_exists(run_path):
+        return None
     manifest = load_manifest(run_path)
     manifest["status"] = "failed"
     return save_manifest(run_path, manifest)
 
 
 def mark_encoded(run_path):
+    if not manifest_exists(run_path):
+        return None
     manifest = load_manifest(run_path)
     manifest["status"] = "encoded"
+    manifest["real_render"] = True
     return save_manifest(run_path, manifest)
