@@ -1,11 +1,27 @@
 """Independent RootSIFT cross-lens/time links; never gate validation by the close reprojection."""
 
 from .motion import *
-from ..common.epipolar import epipolar_inliers
+from ..common.epipolar import epipolar_inliers, pair_seed
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
 cv.setNumThreads(1)
+
+
+def knn_ratio(query, train, ratio):
+    """Exact two-neighbour matches. Independent of FLANN trees and of thread order."""
+    if len(query) == 0 or len(train) < 2:
+        return np.empty(0, int), np.empty(0, int)
+    pairs = cv.BFMatcher(cv.NORM_L2).knnMatch(query, train, k=2)
+    src, dst = [], []
+    for pair in pairs:
+        if len(pair) < 2:
+            continue
+        best, second = pair
+        if best.distance < ratio * second.distance:
+            src.append(best.queryIdx)
+            dst.append(best.trainIdx)
+    return np.asarray(src, int), np.asarray(dst, int)
 
 
 def run():
@@ -124,26 +140,23 @@ def run():
         dest = root / f"m{j:05d}.npz"
         if dest.exists():
             return
-        idx = cv.flann_Index(F[j].astype("f"), dict(algorithm=1, trees=3))
         m = {}
-        for i in pairs[j]:
-            nn, ds = idx.knnSearch(F[i].astype("f"), 2, params={"checks": 20})
-            a = np.flatnonzero(ds[:, 0] < 0.75**2 * ds[:, 1])
-            b = nn[a, 0]
+        for i in sorted(pairs[j]):
+            a, b = knn_ratio(F[i].astype("f"), F[j].astype("f"), 0.75)
             if len(a) < 9:
                 continue
-            ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650)
+            ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650, seed=pair_seed(i, j))
             if ok is not None:
                 m[str(i)] = np.stack((a[ok], b[ok]), -1).astype("uint16")
         np.savez(dest, **m)
 
-    list(ThreadPoolExecutor(14).map(group, pairs))
+    list(ThreadPoolExecutor(14).map(group, sorted(pairs)))
     print("wide pair matches ready", flush=True)
     # Feature-index union: reject contradictory observations from the same image.
     parent = {}
     views = {}
     edges = []
-    for j in pairs:
+    for j in sorted(pairs):
         with np.load(root / f"m{j:05d}.npz") as f:
             for key in f.files:
                 edges.append((int(key), j, f[key]))

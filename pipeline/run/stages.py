@@ -17,6 +17,7 @@ ROOT = Path.cwd()
 PY = sys.executable
 if str(HOME) not in sys.path:
     sys.path.insert(0, str(HOME))
+from pipeline.common.stage_hashes import record_poses, record_rig_after, record_road, snapshot_alignment_inputs
 from pipeline.groundtex.night import apply_flatfield_env
 
 
@@ -342,8 +343,10 @@ def reconstruct(stage):
             mod("poses." + s)
         for s in ("ego", "ego_causal"):
             shutil.copy2(f"poses/{s}.npz", f"poses/{s}_v1.npz")
+        record_poses()
     elif stage == "road":
         road()
+        record_road()
     elif stage == "keyframes":
         keyframes()
     elif stage == "masks":
@@ -390,6 +393,7 @@ def reconstruct(stage):
             mod("groundtex.atlas", a, b, "--workers", 3)
         # Rear paint is scored against the front-owned atlas. If the backup
         # camera is off, rebuild the atlas once with the refined projection.
+        snapshot_alignment_inputs()
         if (Path("calib/rig.json").exists() and "back" in read("calib/rig.json").get("cameras", {})):
             command(PY, "-u", "-m", "pipeline.groundtex.rear_align")
             aligned = read("work/run/rear-align.json") if Path("work/run/rear-align.json").exists() else {}
@@ -401,6 +405,7 @@ def reconstruct(stage):
                 )
                 for a, b in inv["moving"]:
                     mod("groundtex.atlas", a, b, "--workers", 3)
+        record_rig_after()
         # The upstream verifier checks the real bytes, mesh and alpha before
         # serializing statistics. A lens with zero registered observations has
         # no median. Represent only those undefined report fields as JSON null.

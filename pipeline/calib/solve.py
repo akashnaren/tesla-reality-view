@@ -353,7 +353,7 @@ class Scene:
                 it,
                 loss,
                 mode,
-                int(os.getenv("BA_THREADS", "14")),
+                int(os.getenv("BA_THREADS", "1")),
                 len(edges),
                 file=f,
             )

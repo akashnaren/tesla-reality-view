@@ -12,7 +12,7 @@ DATA = RS / "data/drive"
 W = RS / "work/calib"
 OUT = RS / "calib"
 from pipeline.common.cams import CAMS, NC
-from pipeline.common.epipolar import epipolar_inliers
+from pipeline.common.epipolar import epipolar_inliers, pair_seed
 
 
 # World-valid polygons in the 600x389 temporal median contact sheets. At the back
@@ -240,22 +240,35 @@ def match(fr, split=False):
         fp = dest / f"{j:05d}.npz"
         if fp.exists():
             return
-        idx = cv.flann_Index(F[j][1], dict(algorithm=1, trees=3))
+        matcher = cv.BFMatcher(cv.NORM_L2)
         dic = {}
-        for i in ii:
-            matches, dist = idx.knnSearch(F[i][1], 2, params={"checks": 30})
-            ids = np.flatnonzero(dist[:, 0] < (0.75 if i % NC == j % NC else 0.77) ** 2 * dist[:, 1])
-            v = matches[ids, 0]
+        for i in sorted(ii):
+            if len(F[i][1]) == 0 or len(F[j][1]) < 2:
+                continue
+            knn = matcher.knnMatch(F[i][1], F[j][1], k=2)
+            ratio = 0.75 if i % NC == j % NC else 0.77
+            ids, v = [], []
+            for pair in knn:
+                if len(pair) < 2:
+                    continue
+                best, second = pair
+                if best.distance < ratio * second.distance:
+                    ids.append(best.queryIdx)
+                    v.append(best.trainIdx)
+            ids = np.asarray(ids, int)
+            v = np.asarray(v, int)
             if len(ids) < 9:
                 continue
             # Local epipolar test on raw coordinates is intentionally permissive for fisheye; true geometry is tested after unprojection.
-            good = epipolar_inliers(F[i][0][ids], F[j][0][v], 3.5, 0.997, 600)
+            good = epipolar_inliers(
+                F[i][0][ids], F[j][0][v], 3.5, 0.997, 600, seed=pair_seed(i, j)
+            )
             if good is not None:
                 dic[str(i)] = np.column_stack((ids[good], v[good])).astype(np.int32)
         np.savez(fp, **dic)
 
     dest.mkdir(exist_ok=True)
-    list(ThreadPoolExecutor(14).map(group, groups.items()))
+    list(ThreadPoolExecutor(14).map(group, sorted(groups.items())))
 
 
 if __name__ == "__main__":
