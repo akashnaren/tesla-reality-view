@@ -912,6 +912,33 @@ class CleanupSafety(unittest.TestCase):
         cleanup(runs_root=self.root, apply=True)
         self.assertEqual(preexisting.read_bytes(), b"user-frame")
 
+    def test_unrecorded_frame_path_is_not_overwritten(self):
+        frames = self.run / "data" / "drive" / "frames" / "front"
+        frames.mkdir(parents=True)
+        preexisting = frames / "000001.jpg"
+        preexisting.write_bytes(b"user-frame")
+        recorded = frames / "000002.jpg"
+        recorded.write_bytes(b"pipeline-frame")
+        record_written(recorded)
+        from pipeline.ingest.ingest import finish_frame_write, prepare_frame_write
+
+        with self.assertRaises(FileExistsError):
+            prepare_frame_write(preexisting)
+        self.assertEqual(preexisting.read_bytes(), b"user-frame")
+        prepare_frame_write(recorded)
+        recorded.write_bytes(b"rewritten-frame")
+        finish_frame_write(recorded, True)
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["data/drive/frames/front/000001.jpg"], "unknown")
+        self.assertEqual(origins["data/drive/frames/front/000002.jpg"], "pipeline")
+        self.assertEqual(recorded.read_bytes(), b"rewritten-frame")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(preexisting.read_bytes(), b"user-frame")
+
     def test_alignment_snapshot_skips_and_keeps_stray_files(self):
         atlas = self.run / "work" / "run" / "atlas" / "tiles"
         atlas.mkdir(parents=True)
