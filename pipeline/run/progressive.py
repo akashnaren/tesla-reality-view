@@ -31,7 +31,6 @@ from drive import (
     sources,
     exclusions,
 )
-from pipeline.storage.manifest import record_stage_outputs, snapshot_declared_outputs
 from clips import schedule
 from pipeline.storage.paths import safe_append, safe_mkdir, safe_write_text
 
@@ -179,9 +178,6 @@ def advance(base, root, env, m, manifest, lease, args, select):
                 start = time.monotonic()
                 place = begin(gen, k, exclusions(gen, k)) if gen else cwd
                 place.mkdir(exist_ok=True, parents=True)
-                before = (
-                    snapshot_declared_outputs(place, ART[k]) if k in ART else None
-                )
                 e = dict(
                     env,
                     RS=str(place),
@@ -254,15 +250,6 @@ def advance(base, root, env, m, manifest, lease, args, select):
                 atomic_json(manifest, m)
                 if gen:
                     promote(gen, place)
-                if k in ART and before is not None and (base / "run-manifest.json").is_file():
-                    record_stage_outputs(
-                        base,
-                        place,
-                        ART[k],
-                        before=before,
-                        source_root=gen,
-                        failed=False,
-                    )
                 r["status"] = "done"
                 atomic_json(manifest, m)
                 return place, key

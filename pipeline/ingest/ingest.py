@@ -16,8 +16,11 @@ front frame. yaw = counter-clockwise from east, radians. Tesla heading_deg is
 clockwise from north.
 """
 import av, cv2, json, math, os, struct, sys, glob, collections
+from pathlib import Path
+
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor
+from pipeline.storage.manifest import record_written
 
 from pipeline.common.cams import CAMS
 NAMES = {1: 'ver', 2: 'gear', 3: 'seq', 4: 'speed', 5: 'accel_pedal', 6: 'steer', 7: 'blink_l',
@@ -87,7 +90,9 @@ def do_file(args):
         # pair by pts: a few packets never produce a frame, so order alone would shift the metadata
         sei, pts = pending[frame.pts].popleft()
         img = frame.to_ndarray(format='bgr24')
-        cv2.imwrite(os.path.join(outdir, f'{n:06d}.jpg'), img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        frame_path = os.path.join(outdir, f'{n:06d}.jpg')
+        cv2.imwrite(frame_path, img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        record_written(Path(frame_path).resolve())
         r = {'n': n, 'idx': idx, 'pts': pts}; r.update(sei or {})
         rows.append(r); n += 1; idx += 1
     for pkt in c.demux(st):
@@ -128,6 +133,7 @@ def main(root):
         for cam in CAMS: raw[cam].sort(key=lambda r: r['n'])
         raw['_sizes'] = sizes
         json.dump(raw, open(counts_path, 'w'))
+        record_written(Path(counts_path).resolve())
     sizes = raw['_sizes']
 
     # ---- master clock from the front camera
@@ -154,6 +160,7 @@ def main(root):
              heading=heading, gps_x=gx, gps_y=gy, lat=lat, lon=lon, steer=g('steer'),
              ax=g('ax'), ay=g('ay'), az=g('az'), ap=g('ap'), brake=g('brake'),
              blink_l=g('blink_l'), blink_r=g('blink_r'), accel_pedal=g('accel_pedal'), gear=g('gear'))
+    record_written(Path(out, 'timeline.npz').resolve())
 
     # ---- per-camera seq offset relative to front, from identical telemetry tuples
     key = lambda r: (r.get('lat'), r.get('lon'), r.get('speed'), r.get('heading'), r.get('ax'))
@@ -180,11 +187,14 @@ def main(root):
             row['ego_x'] = float(np.interp(tc, t, x)); row['ego_y'] = float(np.interp(tc, t, y))
             row['ego_yaw'] = float(np.interp(tc, t, yaw)); row['ego_speed'] = float(np.interp(tc, t, speed))
             rows.append(row)
-        json.dump(rows, open(os.path.join(out, 'cams', cam + '.json'), 'w'))
+        cam_path = os.path.join(out, 'cams', cam + '.json')
+        json.dump(rows, open(cam_path, 'w'))
+        record_written(Path(cam_path).resolve())
         print(cam, 'frames', len(raw[cam]), 'with sei', len(rows), 't', round(rows[0]['t'], 3), round(rows[-1]['t'], 3))
     json.dump({'fps': fps, 'seq0': seq0, 'origin_lat': lat0, 'origin_lon': lon0, 'seq_offsets': offsets,
                'sizes': sizes, 'cams': CAMS, 'clips': clips, 'duration_s': float(t[-1]),
                'distance_m': float(np.sum(vm * dt))}, open(os.path.join(out, 'meta.json'), 'w'), indent=1)
+    record_written(Path(out, 'meta.json').resolve())
     print('fps', fps, 'duration', t[-1], 'distance', np.sum(vm * dt), 'DR end', x[-1], y[-1], 'GPS end', gx[-1], gy[-1])
 
 

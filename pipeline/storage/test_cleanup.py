@@ -24,10 +24,8 @@ from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import (
     load_manifest,
     record_file,
-    record_stage_outputs,
     refresh_manifest,
     save_manifest,
-    snapshot_declared_outputs,
 )
 from pipeline.storage.paths import PathEscape, safe_write_bytes
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
@@ -741,22 +739,19 @@ class CleanupSafety(unittest.TestCase):
         written = self.run / "frames" / "written.png"
         safe_write_bytes(written, b"pipeline-frame", self.run)
         declared = self.run / "frames" / "declared.png"
-        before = snapshot_declared_outputs(self.run, ["frames/declared.png"])
         declared.write_bytes(b"declared-frame")
-        record_stage_outputs(
-            self.run, self.run, ["frames/declared.png"], before=before, failed=False
-        )
         notes = self.run / "frames" / "notes.txt"
         notes.write_bytes(b"late notes")
         mark_encoded(self.run)
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True)
         self.assertFalse(written.exists())
-        self.assertFalse(declared.exists())
+        self.assertEqual(declared.read_bytes(), b"declared-frame")
         self.assertEqual(notes.read_bytes(), b"late notes")
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
         self.assertEqual(origins["frames/notes.txt"], "unknown")
+        self.assertEqual(origins["frames/declared.png"], "unknown")
 
     def test_copied_user_align_input_and_stage_hash_stay_unknown(self):
         source = self.run / "live"
@@ -773,16 +768,6 @@ class CleanupSafety(unittest.TestCase):
         copied_atlas.parent.mkdir(parents=True)
         copied_align.write_bytes(align.read_bytes())
         copied_atlas.write_bytes(atlas.read_bytes())
-        declared = ["work/run/align-inputs", "work/run/stage-hashes/atlas.json"]
-        before = snapshot_declared_outputs(work, declared)
-        record_stage_outputs(
-            self.run,
-            work,
-            declared,
-            before=before,
-            source_root=source,
-            failed=False,
-        )
         refresh_manifest(self.run)
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
@@ -808,10 +793,6 @@ class CleanupSafety(unittest.TestCase):
         atlas.mkdir(parents=True)
         notes = atlas / "notes.txt"
         notes.write_bytes(b"user notes")
-        before = snapshot_declared_outputs(self.run, ["work/run/atlas"])
-        record_stage_outputs(
-            self.run, self.run, ["work/run/atlas"], before=before, failed=False
-        )
         refresh_manifest(self.run)
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
@@ -831,16 +812,6 @@ class CleanupSafety(unittest.TestCase):
         copied = work / "work" / "run" / "stage-hashes" / "atlas.json"
         copied.parent.mkdir(parents=True)
         copied.write_bytes(owned.read_bytes())
-        declared = ["work/run/stage-hashes/atlas.json"]
-        before = snapshot_declared_outputs(work, declared)
-        record_stage_outputs(
-            self.run,
-            work,
-            declared,
-            before=before,
-            source_root=source,
-            failed=True,
-        )
         refresh_manifest(self.run)
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
@@ -850,7 +821,7 @@ class CleanupSafety(unittest.TestCase):
         )
         self.assertEqual(copied.read_bytes(), b"pipeline atlas")
 
-    def test_successful_copy_keeps_pipeline_ownership_of_recorded_source(self):
+    def test_successful_copy_does_not_adopt_an_unrecorded_copy(self):
         source = self.run / "live"
         work = self.run / ".generations" / "atlas-owned"
         owned = source / "frames" / "owned.png"
@@ -860,19 +831,65 @@ class CleanupSafety(unittest.TestCase):
         copied = work / "frames" / "owned.png"
         copied.parent.mkdir(parents=True)
         copied.write_bytes(owned.read_bytes())
-        before = snapshot_declared_outputs(work, ["frames"])
-        record_stage_outputs(
-            self.run,
-            work,
-            ["frames"],
-            before=before,
-            source_root=source,
-            failed=False,
-        )
         refresh_manifest(self.run)
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
-        self.assertEqual(origins[".generations/atlas-owned/frames/owned.png"], "pipeline")
+        self.assertEqual(origins["live/frames/owned.png"], "pipeline")
+        self.assertEqual(origins[".generations/atlas-owned/frames/owned.png"], "unknown")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(copied.read_bytes(), b"pipeline-frame")
+
+    def test_files_created_under_declared_paths_during_stage_survive_cleanup(self):
+        align = (
+            self.run
+            / ".generations"
+            / "atlas-live"
+            / "work"
+            / "run"
+            / "align-inputs"
+            / "notes.txt"
+        )
+        atlas = (
+            self.run
+            / ".generations"
+            / "atlas-live"
+            / "work"
+            / "run"
+            / "stage-hashes"
+            / "atlas.json"
+        )
+        declared_dir = self.run / "work" / "run" / "atlas" / "notes.txt"
+        align.parent.mkdir(parents=True)
+        atlas.parent.mkdir(parents=True)
+        declared_dir.parent.mkdir(parents=True)
+        align.write_bytes(b"stage notes")
+        atlas.write_bytes(b"user atlas")
+        declared_dir.write_bytes(b"atlas notes")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 31 * 24 * 3600
+        os.utime(align, (old, old))
+        os.utime(atlas, (old, old))
+        os.utime(declared_dir, (old, old))
+        refresh_manifest(self.run)
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True, now=time.time())
+            self.assertEqual(align.read_bytes(), b"stage notes")
+            self.assertEqual(atlas.read_bytes(), b"user atlas")
+            self.assertEqual(declared_dir.read_bytes(), b"atlas notes")
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(
+            origins[".generations/atlas-live/work/run/align-inputs/notes.txt"],
+            "unknown",
+        )
+        self.assertEqual(
+            origins[".generations/atlas-live/work/run/stage-hashes/atlas.json"],
+            "unknown",
+        )
 
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()

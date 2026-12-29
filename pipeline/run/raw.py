@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 from pipeline.ingest.ingest import CAMS, parse_packet
 from pipeline.ingest.ingest import main as index
+from pipeline.storage.manifest import record_written
 from pipeline.storage.paths import safe_mkdir, safe_write_text, write_root_for
 
 
@@ -237,6 +238,7 @@ def ingest():
                             [cv2.IMWRITE_JPEG_QUALITY, 95],
                         ):
                             raise IOError(path)
+                        record_written(path.resolve())
                         local[c].append(
                             dict(sei, n=n, idx=idx - 1, pts=pts, clip=group["name"])
                         )
@@ -262,6 +264,7 @@ def ingest():
     for k in ("x", "y"):
         tl[k] *= ratio
     np.savez(p, **tl)
+    record_written(p.resolve())
     for c in CAMS:
         p = dest / "cams" / f"{c}.json"
         rows = json.loads(p.read_text())
