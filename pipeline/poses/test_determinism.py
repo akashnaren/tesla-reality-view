@@ -19,7 +19,13 @@ from scipy.spatial.transform import Rotation
 from pipeline.common.cams import CAMS_4
 from pipeline.common.epipolar import epipolar_inliers, pair_seed
 from pipeline.common.rig import Camera
-from pipeline.common.stage_hashes import hash_npz, record_poses, snapshot_alignment_inputs
+from pipeline.common.stage_hashes import (
+    hash_file,
+    hash_npz,
+    hash_tree,
+    record_poses,
+    snapshot_alignment_inputs,
+)
 from pipeline.poses.wide import flann_index, flann_ratio
 
 REPO = Path(__file__).resolve().parents[2]
@@ -215,8 +221,22 @@ class PoseStageDeterminism(unittest.TestCase):
             self.assertTrue((root / "work/run/align-inputs/first-atlas/tiles/0_0.png").is_file())
             self.assertTrue((root / "work/run/align-inputs/rig-before.json").is_file())
             self.assertTrue((root / "work/run/align-inputs/frames.json").is_file())
-            self.assertEqual(hashes["first_atlas"], hashes["first_atlas"])
-            self.assertIsNotNone(hashes["rig_before"])
+            self.assertEqual(
+                hashes["first_atlas"],
+                hash_tree(root / "work/run/atlas"),
+            )
+            self.assertEqual(
+                hashes["first_atlas"],
+                hash_tree(root / "work/run/align-inputs/first-atlas"),
+            )
+            self.assertEqual(
+                hashes["rig_before"],
+                hash_file(root / "calib/rig.json"),
+            )
+            self.assertEqual(
+                hashes["rig_before"],
+                hash_file(root / "work/run/align-inputs/rig-before.json"),
+            )
 
 
 if __name__ == "__main__":

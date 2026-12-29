@@ -13,8 +13,14 @@ import numpy as np
 
 from pipeline.groundtex.rear_align import _frames
 
-HASH_FILE = Path("work/run/stage-hashes.json")
+# Each stage owns one file. A later stage must not rewrite an earlier stage's
+# declared drive output, or resume marks the earlier stage invalid.
+HASH_DIR = Path("work/run/stage-hashes")
 ALIGN_DIR = Path("work/run/align-inputs")
+
+
+def hash_path(stage):
+    return HASH_DIR / f"{stage}.json"
 
 
 def _sha_bytes(data):
@@ -56,38 +62,35 @@ def hash_tree(path):
     return digest.hexdigest()
 
 
-def _read_hashes():
-    if HASH_FILE.is_file():
-        return json.loads(HASH_FILE.read_text())
-    return {}
-
-
-def write_hashes(update):
-    HASH_FILE.parent.mkdir(parents=True, exist_ok=True)
-    doc = _read_hashes()
+def write_hashes(stage, update):
+    path = hash_path(stage)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = json.loads(path.read_text()) if path.is_file() else {}
     doc.update(update)
-    tmp = HASH_FILE.with_suffix(".tmp")
+    tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
-    tmp.replace(HASH_FILE)
+    tmp.replace(path)
     return doc
 
 
 def record_poses():
     return write_hashes(
+        "poses",
         dict(
             cross_tracks=hash_npz("work/poses/cross-tracks.npz"),
             offline_poses=hash_npz("poses/ego_v1.npz"),
             offline_fit=hash_npz("work/poses/offline-fit.npz"),
-        )
+        ),
     )
 
 
 def record_road():
     return write_hashes(
+        "road",
         dict(
             road_trajectory=hash_npz("poses/ego.npz"),
             road_trajectory_causal=hash_npz("poses/ego_causal.npz"),
-        )
+        ),
     )
 
 
@@ -112,13 +115,14 @@ def snapshot_alignment_inputs(atlas="work/run/atlas", state="work/run/atlas-stat
         frames = [int(row["n"]) for row in _frames(state)]
     (dest / "frames.json").write_text(json.dumps(frames) + "\n")
     return write_hashes(
+        "atlas",
         dict(
             first_atlas=hash_tree(dest / "first-atlas"),
             rig_before=hash_file(dest / "rig-before.json"),
             align_frames=_sha_bytes((dest / "frames.json").read_bytes()),
-        )
+        ),
     )
 
 
 def record_rig_after(rig="calib/rig.json"):
-    return write_hashes(dict(rig_after=hash_file(rig)))
+    return write_hashes("atlas", dict(rig_after=hash_file(rig)))
