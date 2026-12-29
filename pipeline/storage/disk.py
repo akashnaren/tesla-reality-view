@@ -1,5 +1,7 @@
 """Disk-pressure check before each render. Tests inject usage; no real Drive."""
 
+import json
+import os
 import shutil
 from pathlib import Path
 
@@ -14,6 +16,16 @@ class DiskPressureStop(RuntimeError):
 
 
 def volume_usage(path):
+    override = os.environ.get("RS_STORAGE_TEST_USAGE")
+    if os.environ.get("RS_STORAGE_TEST") == "1" and override:
+        stats = json.loads(override)
+        return {
+            "total": int(stats["total"]),
+            "used": int(stats["used"]),
+            "free": int(stats["free"]),
+            "used_pct": float(stats["used_pct"]),
+            "free_gb": float(stats["free_gb"]),
+        }
     usage = shutil.disk_usage(path)
     used_pct = (usage.used / usage.total) * 100 if usage.total else 100.0
     return {
