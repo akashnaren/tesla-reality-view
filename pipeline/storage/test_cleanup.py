@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "run"))
-from transactions import lock
+from transactions import begin, initialize, lock, promote
 
 from pipeline.storage.cleanup import (
     cleanup,
@@ -30,6 +30,12 @@ from pipeline.storage.manifest import (
 )
 from pipeline.storage.paths import PathEscape, safe_write_bytes
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
+from pipeline.common.stage_hashes import (
+    record_poses,
+    record_rig_after,
+    record_road,
+    snapshot_alignment_inputs,
+)
 
 GB = 1024 ** 3
 FOLDER = "1BSIyv2Bo5FGz_hoFWsT9-UBQt_Vvqypg"
@@ -1074,6 +1080,150 @@ class CleanupSafety(unittest.TestCase):
         cfg["final_video_delete_mode"] = "auto"
         cleanup(runs_root=self.root, apply=True, config=cfg)
         self.assertTrue(local.is_file())
+
+    def _stage_generation(self, fingerprint, stage, exclusions):
+        work = begin(fingerprint, stage, exclusions)
+        return work
+
+    def test_rerun_of_poses_road_and_atlas_rewrites_inherited_copies(self):
+        fingerprint = self.run / "0123456789abcdef"
+        initialize(fingerprint)
+        cwd = Path.cwd()
+        try:
+            poses = self._stage_generation(
+                fingerprint, "poses", ["work/poses", "poses"]
+            )
+            os.chdir(poses)
+            record_poses()
+            promote(fingerprint, poses)
+
+            road = self._stage_generation(
+                fingerprint,
+                "road",
+                ["work/road", "maps/ground-work", "poses/ego.npz", "poses/ego_causal.npz"],
+            )
+            os.chdir(road)
+            record_road()
+            promote(fingerprint, road)
+
+            atlas = self._stage_generation(
+                fingerprint,
+                "atlas",
+                [
+                    "work/run/atlas",
+                    "work/run/atlas-state",
+                    "work/run/atlas-report",
+                    "work/stitch-v2",
+                ],
+            )
+            (atlas / "work/run/atlas/tiles").mkdir(parents=True)
+            (atlas / "work/run/atlas/tiles/0_0.png").write_bytes(b"tile")
+            (atlas / "work/run/atlas-state").mkdir(parents=True)
+            (atlas / "work/run/atlas-state/observations.json").write_text("[]\n")
+            (atlas / "calib").mkdir()
+            (atlas / "calib/rig.json").write_text('{"cameras":{}}\n')
+            record_written(atlas / "work/run/atlas/tiles/0_0.png")
+            record_written(atlas / "work/run/atlas-state/observations.json")
+            record_written(atlas / "calib/rig.json")
+            os.chdir(atlas)
+            snapshot_alignment_inputs()
+            record_rig_after()
+            promote(fingerprint, atlas)
+
+            poses_rerun = self._stage_generation(
+                fingerprint, "poses", ["work/poses", "poses"]
+            )
+            copied_poses = poses_rerun / "work/run/stage-hashes/poses.json"
+            self.assertTrue(copied_poses.is_file())
+            os.chdir(poses_rerun)
+            record_poses()
+            promote(fingerprint, poses_rerun)
+
+            road_rerun = self._stage_generation(
+                fingerprint,
+                "road",
+                ["work/road", "maps/ground-work", "poses/ego.npz", "poses/ego_causal.npz"],
+            )
+            os.chdir(road_rerun)
+            record_road()
+            promote(fingerprint, road_rerun)
+
+            atlas_rerun = self._stage_generation(
+                fingerprint,
+                "atlas",
+                [
+                    "work/run/atlas",
+                    "work/run/atlas-state",
+                    "work/run/atlas-report",
+                    "work/stitch-v2",
+                ],
+            )
+            copied_atlas = atlas_rerun / "work/run/stage-hashes/atlas.json"
+            copied_frames = atlas_rerun / "work/run/align-inputs/frames.json"
+            self.assertTrue(copied_atlas.is_file())
+            self.assertTrue(copied_frames.is_file())
+            (atlas_rerun / "work/run/atlas/tiles").mkdir(parents=True)
+            (atlas_rerun / "work/run/atlas/tiles/0_0.png").write_bytes(b"tile")
+            (atlas_rerun / "work/run/atlas-state").mkdir(parents=True)
+            (atlas_rerun / "work/run/atlas-state/observations.json").write_text("[]\n")
+            record_written(atlas_rerun / "work/run/atlas/tiles/0_0.png")
+            record_written(atlas_rerun / "work/run/atlas-state/observations.json")
+            os.chdir(atlas_rerun)
+            snapshot_alignment_inputs()
+            record_rig_after()
+            self.assertTrue(copied_atlas.is_file())
+            self.assertIn("rig_after", copied_atlas.read_text())
+        finally:
+            os.chdir(cwd)
+
+    def test_rerun_keeps_a_user_file_copied_onto_a_stage_hash_path(self):
+        fingerprint = self.run / "0123456789abcdef"
+        initialize(fingerprint)
+        atlas = begin(
+            fingerprint,
+            "atlas",
+            [
+                "work/run/atlas",
+                "work/run/atlas-state",
+                "work/run/atlas-report",
+                "work/stitch-v2",
+            ],
+        )
+        planted = atlas / "work/run/stage-hashes/atlas.json"
+        planted.parent.mkdir(parents=True)
+        planted.write_text('{"user": true}\n')
+        refresh_manifest(self.run)
+        promote(fingerprint, atlas)
+        rerun = begin(
+            fingerprint,
+            "atlas",
+            [
+                "work/run/atlas",
+                "work/run/atlas-state",
+                "work/run/atlas-report",
+                "work/stitch-v2",
+            ],
+        )
+        copied = rerun / "work/run/stage-hashes/atlas.json"
+        (rerun / "work/run/atlas").mkdir(parents=True)
+        (rerun / "work/run/atlas-state").mkdir(parents=True)
+        (rerun / "calib").mkdir()
+        (rerun / "calib/rig.json").write_text('{"cameras":{}}\n')
+        cwd = Path.cwd()
+        try:
+            os.chdir(rerun)
+            with self.assertRaises(FileExistsError):
+                snapshot_alignment_inputs()
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(copied.read_text(), '{"user": true}\n')
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(
+            origins[str(copied.relative_to(self.run))],
+            "unknown",
+        )
 
     def test_disk_pressure_prune_call_is_dry_run(self):
         source = Path(__file__).resolve().parents[1] / "run" / "drive.py"

@@ -148,6 +148,45 @@ def clone(src, dst):
     subprocess.run(["/bin/cp", *flags, str(src), str(dst)], check=True)
 
 
+def _manifest_records():
+    """Load ownership helpers. transactions is imported with pipeline/run on sys.path."""
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from pipeline.storage.manifest import pipeline_wrote, record_written
+
+    return pipeline_wrote, record_written
+
+
+def inherit_copied_ownership(source, dest):
+    """Record a begin() copy only when the source is still a matching pipeline file.
+
+    The record happens in this copy step. A later directory scan does not adopt
+    files. A user file, a changed file, and a symlink stay unrecorded.
+    """
+    source = Path(source)
+    dest = Path(dest)
+    if source.is_symlink() or dest.is_symlink():
+        return
+    pipeline_wrote, record_written = _manifest_records()
+    if source.is_file():
+        if dest.is_file() and not dest.is_symlink() and pipeline_wrote(source):
+            record_written(dest)
+        return
+    if not source.is_dir() or not dest.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+        for name in filenames:
+            copied = current / name
+            if copied.is_symlink() or not copied.is_file():
+                continue
+            original = source / copied.relative_to(dest)
+            if pipeline_wrote(original):
+                record_written(copied)
+
+
 def begin(root, k, exclusions):
     source = root.resolve(strict=True)
     versions = source.parent
@@ -168,6 +207,7 @@ def begin(root, k, exclusions):
             # -c clones data blocks on APFS; -p preserves source times used by
             # upstream cache logic. No hard links to mutable producer outputs.
             clone(p, out)
+            inherit_copied_ownership(p, out)
 
     for p in source.iterdir():
         if p.name in excluded:
