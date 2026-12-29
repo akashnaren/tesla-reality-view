@@ -7,11 +7,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pipeline.storage.cleanup import cleanup, prune_expired_failed_scratch, safe_delete
+from pipeline.storage.cleanup import (
+    cleanup,
+    load_rollout,
+    prune_expired_failed_scratch,
+    safe_delete,
+)
 from pipeline.storage.drive_proof import verify_drive_proof
 from pipeline.storage.export import export_final
 from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import load_manifest, refresh_manifest, save_manifest
+from pipeline.storage.paths import PathEscape
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
 
 GB = 1024 ** 3
@@ -30,6 +36,7 @@ def ok_usage():
 
 class CleanupSafety(unittest.TestCase):
     def setUp(self):
+        os.environ["RS_STORAGE_TEST"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "runs"
         self.footage = Path(self.tmp.name) / "clips"
@@ -199,6 +206,182 @@ class CleanupSafety(unittest.TestCase):
         result = cleanup(runs_root=self.root, apply=False)
         self.assertEqual(result["model_weights"]["action"], "report")
         self.assertIsNone(result["model_weights"]["size_cap_bytes"])
+
+    def _prove(self):
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+        )
+        return local
+
+    def test_c1_run_id_dotdot_does_not_delete_outside(self):
+        victim = Path(self.tmp.name) / "victim"
+        victim.mkdir()
+        keep = victim / "keep-me.bin"
+        keep.write_bytes(b"keep-me")
+        frame = victim / "frames"
+        frame.mkdir()
+        (frame / "0001.png").write_bytes(b"frame")
+        (victim / "run-manifest.json").write_text(
+            '{"run_id":"victim","status":"encoded","source_clips":[],'
+            '"files":[{"path":"frames/0001.png","kind":"frame","bytes":5,'
+            '"mtime":0},{"path":"keep-me.bin","kind":"intermediate","bytes":7,'
+            '"mtime":0}]}\n'
+        )
+        with self.assertRaises(ValueError):
+            cleanup(runs_root=self.root, run_id="../victim", apply=True)
+        self.assertTrue(keep.is_file())
+        self.assertTrue((frame / "0001.png").is_file())
+
+    def test_c2_published_releases_are_never_deleted(self):
+        release = self.run / "releases" / "preview-1"
+        (release / "ground").mkdir(parents=True)
+        (release / "rsb").mkdir()
+        (release / "objects").mkdir()
+        files = {
+            release / "map.json": b"{}",
+            release / "ground" / "tile.webp": b"webp",
+            release / "rsb" / "index.json": b"{}",
+            release / "objects" / "1.ply": b"ply",
+        }
+        for path, data in files.items():
+            path.write_bytes(data)
+        scene = Path(self.tmp.name) / "scene-link"
+        scene.symlink_to(release, target_is_directory=True)
+        refresh_manifest(self.run)
+        self._prove()
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        for path in files:
+            self.assertTrue(path.is_file(), path)
+        mark_failed(self.run)
+        old = time.time() - 25 * 3600
+        for path in files:
+            os.utime(path, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        for path in files:
+            self.assertTrue(path.is_file(), path)
+
+    def test_c2_live_generation_symlink_keeps_target_frames(self):
+        gen = self.run / ".generations" / "abc" / "frames"
+        gen.mkdir(parents=True)
+        frame = gen / "0001.png"
+        frame.write_bytes(b"gen-frame")
+        (self.run / "current").symlink_to(self.run / ".generations" / "abc")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(frame.is_file())
+
+    def test_h1_cleanup_refuses_symlink_run_dir(self):
+        outside = Path(self.tmp.name) / "outside-workspace"
+        (outside / "frames").mkdir(parents=True)
+        victim = outside / "frames" / "0001.png"
+        victim.write_bytes(b"outside-frame")
+        (outside / "run-manifest.json").write_text(
+            '{"run_id":"linked","status":"encoded","source_clips":[],'
+            '"files":[{"path":"frames/0001.png","kind":"frame","bytes":13,'
+            '"mtime":0}]}\n'
+        )
+        linked = self.root / "linked"
+        linked.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            cleanup(runs_root=self.root, run_id="linked", apply=True)
+        self.assertTrue(victim.is_file())
+
+    def test_h4_tampered_or_forged_proof_does_not_delete_final(self):
+        local = self._prove()
+        local.write_bytes(b"TAMPERED-AFTER-PROOF")
+        from pipeline.storage.config import load_config
+
+        cfg = load_config()
+        cfg = dict(cfg)
+        cfg["final_video_delete_mode"] = "auto"
+        rollout = self.root.parent / "cleanup-rollout.json"
+        rollout.write_text('{"checksum_gate_passes": 2, "runs": ["a", "b"]}\n')
+        cleanup(runs_root=self.root, apply=True, config=cfg)
+        self.assertTrue(local.is_file())
+        self.assertEqual(local.read_bytes(), b"TAMPERED-AFTER-PROOF")
+        manifest = load_manifest(self.run)
+        manifest["drive_proof"] = {"forged": True}
+        save_manifest(self.run, manifest)
+        local.write_bytes(b"final-render-bytes")
+        cleanup(runs_root=self.root, apply=True, config=cfg)
+        self.assertTrue(local.is_file())
+
+    def test_m1_synthetic_proves_do_not_advance_rollout(self):
+        self._prove()
+        other = prepare_run(
+            "demo2",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )["path"]
+        final = Path(self.tmp.name) / "final2.mp4"
+        final.write_bytes(b"final-render-bytes-2")
+        export_final(other, final)
+        local = other / "export" / "final2.mp4"
+        hashes = file_hashes(local)
+        verify_drive_proof(
+            other,
+            {
+                "id": "drive-file-2",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+        )
+        state = load_rollout(self.root)
+        self.assertEqual(state["checksum_gate_passes"], 0)
+
+    def test_m4_runner_lock_keeps_scratch_even_if_encoded(self):
+        (self.run / "runner.lock").write_text("held\n")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(self.frame.is_file())
+
+    def test_m5_cleanup_refuses_override_without_test_flag(self):
+        os.environ.pop("RS_STORAGE_TEST", None)
+        with self.assertRaises(PathEscape):
+            cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(self.frame.is_file())
+
+    def test_m6_render_mp4_kept_without_drive_proof(self):
+        render = self.run / "out" / "render.mp4"
+        render.parent.mkdir()
+        render.write_bytes(b"render-bytes")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(render.is_file())
+
+    def test_l1_hard_link_of_source_clip_is_kept(self):
+        linked = self.run / "work.bin"
+        os.link(self.clip, linked)
+        manifest = load_manifest(self.run)
+        manifest["source_clips"] = [str(self.clip)]
+        save_manifest(self.run, manifest)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(linked.is_file())
+        self.assertTrue(self.clip.is_file())
 
 
 if __name__ == "__main__":

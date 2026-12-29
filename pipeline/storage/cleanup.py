@@ -3,7 +3,7 @@
 Dry-run is the default. Pass apply=True to delete eligible scratch and
 intermediates. Final-video deletion stays report-only until config says
 otherwise and two checksum-gate renders have passed. Source TeslaCam clips
-are never deleted.
+are never deleted. Published scenes and live symlink targets are never deleted.
 """
 
 import json
@@ -11,20 +11,28 @@ import os
 import time
 from pathlib import Path
 
-from pipeline.storage.config import load_config, work_root
+from pipeline.storage.config import load_config
+from pipeline.storage.drive_proof import DriveProofError, reverify_stored_proof
 from pipeline.storage.manifest import MANIFEST_NAME, load_manifest, refresh_manifest
 from pipeline.storage.paths import (
     PathEscape,
-    assert_inside_work_root,
+    abspath,
+    authorize_runs_root,
+    contain_path,
+    contain_run,
+    default_runs_root,
     is_protected,
     refuse_bot_box_root,
+    refuse_symlink,
     same_file,
+    validate_run_id,
 )
 
 SCRATCH_KINDS = {"scratch", "frame", "intermediate"}
 CACHE_KINDS = {"mesh", "splat", "archive"}
 LOG_KINDS = {"log"}
 KEEP_NAMES = {MANIFEST_NAME, "manifest.json", "runner.lock"}
+KEEP_KINDS = {"published"}
 ROLLOUT_NAME = "cleanup-rollout.json"
 
 
@@ -50,12 +58,16 @@ def rollout_path(runs_root):
 
 def load_rollout(runs_root):
     path = rollout_path(runs_root)
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return {"checksum_gate_passes": 0, "runs": []}
     return json.loads(path.read_text())
 
 
-def record_rollout_pass(runs_root, run_id):
+def record_rollout_pass(runs_root, run_id, real_render=False):
+    """Count a checksum-gate pass only for a real Mac render."""
+    if not real_render:
+        return load_rollout(runs_root)
+    run_id = validate_run_id(run_id)
     state = load_rollout(runs_root)
     if run_id not in state["runs"]:
         state["runs"].append(run_id)
@@ -73,21 +85,73 @@ def is_source_clip(path, manifest):
     for clip in _source_clips(manifest):
         if same_file(path, clip):
             return True
+    return False
+
+
+def _symlink_target(link):
+    raw = Path(os.readlink(link))
+    if raw.is_absolute():
+        return abspath(raw)
+    return abspath(Path(link).parent / raw)
+
+
+def live_symlink_targets(run_path, run_id=None):
+    """Collect files and directories that a live symlink currently points at."""
+    run_path = Path(run_path)
+    targets = []
+    for dirpath, dirnames, filenames in os.walk(run_path, followlinks=False):
+        current = Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            link = current / name
+            if not link.is_symlink():
+                continue
+            try:
+                targets.append(_symlink_target(link))
+            except OSError:
+                continue
+        dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+    if run_id:
+        scene = Path.home() / "scene" / run_id
+        if scene.is_symlink():
+            try:
+                targets.append(_symlink_target(scene))
+            except OSError:
+                pass
+    return targets
+
+
+def pointed_by_live_symlink(path, targets):
+    path_abs = abspath(path)
+    for target in targets:
+        if path_abs == target:
+            return True
         try:
-            if Path(path).resolve() == clip.resolve():
-                return True
-        except OSError:
+            path_abs.relative_to(target)
+            return True
+        except ValueError:
             continue
     return False
 
 
-def classify_action(entry, manifest, config, now, rollout):
+def proof_is_current(run_path, config=None):
+    try:
+        reverify_stored_proof(run_path, config=config)
+        return True
+    except (DriveProofError, PathEscape, OSError, ValueError, FileNotFoundError):
+        return False
+
+
+def runner_lock_held(run_path):
+    lock = Path(run_path) / "runner.lock"
+    return lock.exists() or lock.is_symlink()
+
+
+def classify_action(entry, manifest, config, now, rollout, verified=False, locked=False):
     kind = entry.get("kind") or "intermediate"
     rel = entry.get("path") or ""
     name = Path(rel).name
     status = manifest.get("status") or ""
     encoded = status in {"encoded", "ready_for_drive", "drive_verified"}
-    verified = bool(manifest.get("drive_proof"))
     failed = status == "failed"
     age_h = _age_hours(entry.get("mtime"), now)
     age_d = _age_days(entry.get("mtime"), now)
@@ -99,15 +163,24 @@ def classify_action(entry, manifest, config, now, rollout):
             return "keep", "run log or manifest retained"
         return "keep", "runner receipt retained"
 
+    if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
+        return "keep", "published scene retained"
+
+    if rel.startswith(".generations/") or "/.generations/" in f"/{rel}":
+        return "keep", "generation workspace retained"
+
+    if locked and kind in SCRATCH_KINDS | CACHE_KINDS | {"final"}:
+        return "keep", "runner.lock is present"
+
     if kind == "final" or rel.startswith("export/"):
         if not verified:
-            return "keep", "final video kept until Drive proof passes"
+            return "keep", "final video kept until Drive proof is re-verified"
         mode = config["final_video_delete_mode"]
         needed = config["final_video_rollout_renders_required"]
         passes = int(rollout.get("checksum_gate_passes") or 0)
         if mode != "auto" or passes < needed:
             return "report", "final video deletion is report-only for the rollout"
-        return "delete", "Drive proof passed and rollout allows final-video delete"
+        return "delete", "Drive proof re-verified and rollout allows final-video delete"
 
     if kind in SCRATCH_KINDS:
         if encoded:
@@ -135,14 +208,16 @@ def classify_action(entry, manifest, config, now, rollout):
     return "keep", "unclassified file retained"
 
 
-def safe_delete(path, run_path, manifest):
+def safe_delete(path, run_path, manifest, live_targets=None):
     path = Path(path)
     run_path = Path(run_path)
     if is_source_clip(path, manifest):
         raise CleanupError(f"refusing to delete source clip: {path}")
     if is_protected(path, extra=_source_clips(manifest)):
         raise CleanupError(f"refusing to delete protected path: {path}")
-    assert_inside_work_root(path, run_path)
+    contain_path(path, run_path, allow_leaf_symlink=True)
+    if live_targets and pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
+        raise CleanupError(f"refusing to delete live symlink target: {path}")
     if path.is_symlink():
         path.unlink()
         return
@@ -151,24 +226,43 @@ def safe_delete(path, run_path, manifest):
     path.unlink()
 
 
-def plan_run(run_path, config=None, now=None, rollout=None):
+def _authorize_root(runs_root, config=None, env=None):
+    runs_root = Path(runs_root)
+    refuse_bot_box_root(runs_root, config=config)
+    refuse_symlink(runs_root, "runs root")
+    return authorize_runs_root(runs_root, config=config, env=env)
+
+
+def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None):
     cfg = config or load_config()
     run_path = Path(run_path)
     refuse_bot_box_root(run_path, config=cfg)
+    if run_path.is_symlink():
+        raise PathEscape(f"run directory must not be a symlink: {run_path}")
+    if runs_root is not None:
+        contain_run(runs_root, run_path.name)
+    contain_path(run_path, run_path.parent)
     manifest = load_manifest(run_path)
     now = _now(now)
     rollout = rollout or {"checksum_gate_passes": 0, "runs": []}
+    verified = proof_is_current(run_path, config=cfg)
+    locked = runner_lock_held(run_path)
+    live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
     actions = []
     for entry in manifest.get("files") or []:
         rel = entry["path"]
         path = run_path / rel
-        action, reason = classify_action(entry, manifest, cfg, now, rollout)
+        action, reason = classify_action(
+            entry, manifest, cfg, now, rollout, verified=verified, locked=locked
+        )
         try:
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
                 raise PathEscape(f"manifest path escapes work root: {rel}")
-            assert_inside_work_root(path, run_path)
+            contain_path(path, run_path, allow_leaf_symlink=True)
             if is_source_clip(path, manifest):
                 action, reason = "keep", "source TeslaCam clip"
+            elif pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
+                action, reason = "keep", "live symlink target retained"
         except PathEscape as exc:
             action, reason = "refuse", str(exc)
         actions.append(
@@ -180,9 +274,14 @@ def plan_run(run_path, config=None, now=None, rollout=None):
                 "bytes": entry.get("bytes") or 0,
             }
         )
-    if manifest.get("cache_intermediates"):
+    if manifest.get("cache_intermediates") and not locked:
         actions = _apply_lru(actions, cfg)
-    return {"run_id": manifest["run_id"], "run_path": str(run_path), "actions": actions}
+    return {
+        "run_id": manifest["run_id"],
+        "run_path": str(run_path),
+        "actions": actions,
+        "live_targets": [str(t) for t in live_targets],
+    }
 
 
 def _apply_lru(actions, config):
@@ -195,7 +294,6 @@ def _apply_lru(actions, config):
     total = sum(item["bytes"] for item in cached)
     if total <= cap:
         return actions
-    # Oldest first: manifest order is refresh order; drop from the front.
     overflow = total - cap
     for item in cached:
         if overflow <= 0:
@@ -208,7 +306,10 @@ def _apply_lru(actions, config):
 
 def apply_plan(plan, apply=False):
     run_path = Path(plan["run_path"])
+    if run_path.is_symlink():
+        raise PathEscape(f"run directory must not be a symlink: {run_path}")
     manifest = load_manifest(run_path)
+    live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
     deleted = []
     reported = []
     kept = []
@@ -235,7 +336,7 @@ def apply_plan(plan, apply=False):
             if Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts:
                 raise PathEscape(f"manifest path escapes work root: {item['path']}")
             if path.exists() or path.is_symlink():
-                safe_delete(path, run_path, manifest)
+                safe_delete(path, run_path, manifest, live_targets=live_targets)
             deleted.append(item)
         except (OSError, PathEscape, CleanupError) as exc:
             failures.append(dict(item, error=str(exc)))
@@ -259,12 +360,18 @@ def apply_plan(plan, apply=False):
 def iter_run_dirs(runs_root):
     runs_root = Path(runs_root)
     refuse_bot_box_root(runs_root)
+    refuse_symlink(runs_root, "runs root")
     if not runs_root.is_dir():
         return
     for child in sorted(runs_root.iterdir()):
         if child.name.startswith("."):
             continue
         if child.is_symlink():
+            continue
+        try:
+            validate_run_id(child.name)
+            contain_run(runs_root, child.name)
+        except (ValueError, PathEscape):
             continue
         if (child / MANIFEST_NAME).is_file():
             yield child
@@ -279,20 +386,26 @@ def cleanup(
     env=None,
 ):
     cfg = config or load_config()
-    runs_root = Path(runs_root) if runs_root is not None else work_root(config=cfg, env=env)
-    refuse_bot_box_root(runs_root, config=cfg)
+    if runs_root is None:
+        runs_root = default_runs_root(config=cfg, env=env)
+    else:
+        runs_root = _authorize_root(runs_root, config=cfg, env=env)
     rollout = load_rollout(runs_root)
     targets = []
     if run_id:
-        targets = [runs_root / run_id]
+        targets = [contain_run(runs_root, run_id)]
     else:
         targets = list(iter_run_dirs(runs_root))
     reports = []
     ok = True
     for run_path in targets:
+        if run_path.is_symlink():
+            raise PathEscape(f"run directory must not be a symlink: {run_path}")
         if not (run_path / MANIFEST_NAME).is_file():
             continue
-        plan = plan_run(run_path, config=cfg, now=now, rollout=rollout)
+        plan = plan_run(
+            run_path, config=cfg, now=now, rollout=rollout, runs_root=runs_root
+        )
         result = apply_plan(plan, apply=apply)
         result["run_id"] = plan["run_id"]
         reports.append(result)
@@ -302,16 +415,17 @@ def cleanup(
     return {"ok": ok, "apply": apply, "runs": reports, "model_weights": weights}
 
 
-def prune_expired_failed_scratch(runs_root, apply=True, config=None, now=None):
+def prune_expired_failed_scratch(runs_root, apply=True, config=None, now=None, env=None):
     """On disk-pressure warn, delete expired failed-run scratch inside the work root."""
     cfg = config or load_config()
+    runs_root = _authorize_root(runs_root, config=cfg, env=env)
     now = _now(now)
     reports = []
     for run_path in iter_run_dirs(runs_root):
         manifest = load_manifest(run_path)
         if manifest.get("status") != "failed":
             continue
-        plan = plan_run(run_path, config=cfg, now=now)
+        plan = plan_run(run_path, config=cfg, now=now, runs_root=runs_root)
         plan["actions"] = [
             item
             for item in plan["actions"]
@@ -335,7 +449,7 @@ def report_model_weights(config=None, now=None, weights_root=None):
     if weights_root is None:
         return report
     root = Path(weights_root)
-    if not root.exists():
+    if not root.exists() or root.is_symlink():
         return report
     ttl = cfg["ttl_model_weights_days"]
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):

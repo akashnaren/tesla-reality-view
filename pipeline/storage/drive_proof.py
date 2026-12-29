@@ -143,6 +143,12 @@ def verify_drive_proof(run_path, metadata, config=None):
     )
     manifest["status"] = "drive_verified"
     save_manifest(run_path, manifest)
+    if manifest.get("real_render"):
+        from pipeline.storage.cleanup import record_rollout_pass
+
+        record_rollout_pass(
+            run_path.parent, manifest["run_id"], real_render=True
+        )
     return record
 
 
