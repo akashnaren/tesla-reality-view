@@ -12,6 +12,7 @@ PY = sys.executable
 
 COMMANDS = [
     [PY, "-m", "pipeline.common.test_render_target"],
+    [PY, "-m", "pipeline.common.test_camera_project"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr8"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr9"],
     [PY, "-m", "pipeline.common.epipolar_selftest"],
