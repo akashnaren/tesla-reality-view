@@ -257,8 +257,12 @@ def displacement(photo, drawn, valid, metres):
     return float(abs(axis @ [dx - reach, dy - reach]) * metres), float(score.max())
 
 
-def paint(ctx, view, metres=0.04, side=64, keyed=False):
-    """Marking displacement on 2.56 m road patches of one photograph."""
+def paint(ctx, view, metres=0.04, side=64, keyed=False, cells=None):
+    """Marking displacement on 2.56 m road patches of one photograph.
+
+    `cells` scores those ground patches. The default still takes every road
+    patch this photograph sees.
+    """
     C = ctx.rig[view.cam]
     road = (view.region["road_path"] | view.region["road_beside"]) & (view.reach < 18)
     span = metres * side
@@ -267,7 +271,9 @@ def paint(ctx, view, metres=0.04, side=64, keyed=False):
     out = []
     full = cv.imread(f"data/drive/frames/{view.cam}/{view.n:06d}.jpg")
     full = ctx.photometry.apply(view.cam, view.n, full[:, :, ::-1])[:, :, ::-1]
-    for i, j in np.unique(np.floor(view.xy[road] / span).astype(int), axis=0):
+    if cells is None:
+        cells = np.unique(np.floor(view.xy[road] / span).astype(int), axis=0)
+    for i, j in cells:
         x, y = np.meshgrid(np.arange(side), np.arange(side))
         xy = np.array([i, j]) * span + (np.stack([x, y], -1) + 0.5) * metres
         X = np.concatenate([xy, ctx.atlas.height(xy)[..., None]], -1)

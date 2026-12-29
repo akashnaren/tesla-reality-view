@@ -20,7 +20,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 from pipeline.common.holdout import held
 from pipeline.common.render_target import require_render_host
-from pipeline.common.rig import frame_table, load_rig
+from pipeline.common.rig import T_world_cam, frame_table, load_rig
 from pipeline.heldout.evaluate import Context, View, paint
 
 ALIGN_CAMS = ("back", "left_repeater", "right_repeater")
@@ -123,16 +123,99 @@ def split_align_rows(rows):
     return ordered[::2], ordered[1::2]
 
 
-def _measure(ctx, rows, cam="back"):
-    """Residuals keyed by (frame, ground patch)."""
+# Back patches are scored only where a repeater also sees the same ground.
+# A repeater patch is scored only where the backup camera also sees it.
+PARTNER_CAMS = {
+    "back": ("left_repeater", "right_repeater"),
+    "left_repeater": ("back",),
+    "right_repeater": ("back",),
+}
+PATCH_METRES = 0.04
+PATCH_SIDE = 64
+
+
+def nearest_row(rows, t):
+    """Closest frame time. A tie keeps the lower frame number."""
+    return min(rows, key=lambda row: (abs(float(row["t"]) - float(t)), int(row["n"])))
+
+
+def shared_cells(cells, partner_seen):
+    """Keep a ground patch only when a partner camera also sees its centre."""
+    kept = []
+    for cell, seen in zip(cells, partner_seen):
+        if seen:
+            kept.append((int(cell[0]), int(cell[1])))
+    return kept
+
+
+def _partner_rows(cam):
+    partners = PARTNER_CAMS.get(cam, ())
+    out = {}
+    for name in partners:
+        try:
+            rows = frame_table(name)
+        except (OSError, KeyError, ValueError):
+            continue
+        have = {int(path.stem) for path in Path("masks/road", name).glob("*.png")}
+        rows = [row for row in rows if int(row["n"]) in have]
+        if rows:
+            out[name] = rows
+    return out
+
+
+def ground_seen(ctx, cam_name, n, t, xy):
+    """True where the ground point lands on road inside this camera."""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    if cam_name not in ctx.rig or len(xy) == 0:
+        return np.zeros(len(xy), bool)
+    camera = ctx.rig[cam_name]
+    height = np.asarray(ctx.atlas.height(xy), float).reshape(-1)
+    world = np.concatenate([xy, height[:, None]], -1)
+    T = T_world_cam(camera, t, camera.height / 2, ctx.traj)
+    cam_xyz = np.einsum("ji,nj->ni", T[:3, :3], world - T[:3, 3])
+    uv, ok = camera.project(cam_xyz)
+    ok = np.asarray(ok, bool) & np.isfinite(height) & np.all(np.isfinite(uv), axis=-1)
+    road = cv.imread(f"masks/road/{cam_name}/{int(n):06d}.png", cv.IMREAD_UNCHANGED)
+    if road is None:
+        return np.zeros(len(xy), bool)
+    px = np.clip(np.rint(np.nan_to_num(uv)).astype(int), 0, [camera.width - 1, camera.height - 1])
+    return ok & (road[px[:, 1], px[:, 0]] != 0)
+
+
+def overlap_cells(ctx, view, cam):
+    """Road patches this camera sees whose centre a partner camera also sees."""
+    road = (view.region["road_path"] | view.region["road_beside"]) & (view.reach < 18)
+    span = PATCH_METRES * PATCH_SIDE
+    cells = np.unique(np.floor(view.xy[road] / span).astype(int), axis=0)
+    if len(cells) == 0:
+        return []
+    centres = cells * span + 0.5 * span
+    partners = _partner_rows(cam)
+    if not partners:
+        return []
+    seen = np.zeros(len(cells), bool)
+    for name, rows in partners.items():
+        row = nearest_row(rows, view.t)
+        seen |= ground_seen(ctx, name, row["n"], row["t"], centres)
+    return shared_cells(cells, seen)
+
+
+def _measure(ctx, rows, cam="back", cells_by_frame=None):
+    """Residuals keyed by (frame, ground patch), plus the scored cells."""
     cv.setNumThreads(1)
     cv.setRNGSeed(ALIGN_SEED)
     found = {}
+    cells_out = {}
     for row in select_align_rows(rows):
         view = View(ctx, cam, row["n"], row["t"])
-        for cm, _region, key in paint(ctx, view, keyed=True):
+        if cells_by_frame is None:
+            cells = overlap_cells(ctx, view, cam)
+        else:
+            cells = cells_by_frame.get(int(row["n"]), [])
+        cells_out[int(row["n"])] = [(int(cell[0]), int(cell[1])) for cell in cells]
+        for cm, _region, key in paint(ctx, view, keyed=True, cells=cells):
             found[tuple(key)] = float(cm)
-    return found
+    return found, cells_out
 
 
 def score_common(found, baseline_found, cam="back"):
@@ -184,11 +267,11 @@ def score_common(found, baseline_found, cam="back"):
     )
 
 
-def _score(ctx, rows, cam="back", baseline_found=None):
-    found = _measure(ctx, rows, cam)
+def _score(ctx, rows, cam="back", baseline_found=None, cells_by_frame=None):
+    found, cells = _measure(ctx, rows, cam, cells_by_frame)
     base = found if baseline_found is None else baseline_found
     scored = score_common(found, base, cam)
-    return scored, found
+    return scored, found, cells
 
 
 def _better(candidate, incumbent):
@@ -248,7 +331,7 @@ def align_camera(ctx, cam_name, rows, rig_path):
     base_T = cam.T_ego_cam.copy()
     base_p = cam.params.copy()
     tune_rows, validation_rows = split_align_rows(rows)
-    baseline, baseline_found = _score(ctx, tune_rows, cam_name)
+    baseline, baseline_found, baseline_cells = _score(ctx, tune_rows, cam_name)
     if baseline is None:
         return dict(applied=False, reason="paint was not readable", frames=len(rows), cam=cam_name)
     print(
@@ -269,7 +352,7 @@ def align_camera(ctx, cam_name, rows, rig_path):
     def consider(yaw, roll, cx):
         nonlocal best, best_score
         _apply(cam, base_T, base_p, yaw, roll, cx)
-        scored, _found = _score(ctx, tune_rows, cam_name, baseline_found)
+        scored, _found, _cells = _score(ctx, tune_rows, cam_name, baseline_found, baseline_cells)
         trials.append(dict(yaw=float(yaw), roll=float(roll), cx=float(cx), score=scored))
         summary = None if scored is None else {k: scored[k] for k in ("patches", "lost", "median_cm", "p90_cm", "cost")}
         print(
@@ -308,17 +391,46 @@ def align_camera(ctx, cam_name, rows, rig_path):
     validation = None
     validation_baseline = None
     validation_ok = False
-    if tune_ok and validation_rows:
-        validation_baseline, validation_found = _score(ctx, validation_rows, cam_name)
+    # Score the odd frames even when the tune gate fails, so the log shows
+    # the held-out cost. The apply rule still requires the tune gate.
+    if validation_rows:
+        validation_baseline, validation_found, validation_cells = _score(
+            ctx, validation_rows, cam_name
+        )
         if validation_baseline is not None:
             _apply(cam, base_T, base_p, best["yaw"], best["roll"], best["cx"])
-            validation, _found = _score(ctx, validation_rows, cam_name, validation_found)
+            validation, _found, _cells = _score(
+                ctx, validation_rows, cam_name, validation_found, validation_cells
+            )
             _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
             validation_ok = (
-                validation is not None
+                tune_ok
+                and validation is not None
                 and validation["cost"] < validation_baseline["cost"]
                 and validation["median_cm"] <= validation_baseline["median_cm"]
             )
+        print(
+            cam_name,
+            "align validation",
+            json.dumps(
+                dict(
+                    tune_ok=bool(tune_ok),
+                    baseline=None
+                    if validation_baseline is None
+                    else {
+                        key: validation_baseline[key]
+                        for key in ("patches", "lost", "median_cm", "p90_cm", "cost")
+                    },
+                    best=None
+                    if validation is None
+                    else {
+                        key: validation[key]
+                        for key in ("patches", "lost", "median_cm", "p90_cm", "cost")
+                    },
+                )
+            ),
+            flush=True,
+        )
     improved = bool(tune_ok and validation_ok)
     report = dict(
         cam=cam_name,

@@ -405,6 +405,77 @@ class RepeaterHoldoutGate(unittest.TestCase):
         self.assertEqual(score["cost"], 16.23)
 
 
+class OverlapPatches(unittest.TestCase):
+    def test_shared_cells_keep_only_ground_a_partner_sees(self):
+        cells = [(1, 2), (3, 4), (5, 6)]
+        kept = rear_align.shared_cells(cells, [True, False, True])
+        self.assertEqual(kept, [(1, 2), (5, 6)])
+
+    def test_nearest_row_breaks_a_time_tie_by_frame_number(self):
+        rows = [dict(n=8, t=1.2), dict(n=3, t=1.0), dict(n=4, t=1.0)]
+        chosen = rear_align.nearest_row(rows, 1.0)
+        self.assertEqual(chosen["n"], 3)
+
+    def test_back_partners_are_the_two_repeaters(self):
+        self.assertEqual(
+            rear_align.PARTNER_CAMS["back"], ("left_repeater", "right_repeater")
+        )
+        self.assertEqual(rear_align.PARTNER_CAMS["right_repeater"], ("back",))
+
+    def test_lost_patch_penalty_and_cost_gate_stay(self):
+        self.assertEqual(rear_align.LOST_PATCH_CM, 8.0)
+        baseline = dict(median_cm=8.0, p90_cm=20.0, patches=18, cost=21.90)
+        short = dict(median_cm=7.0, p90_cm=18.0, patches=11, cost=20.03)
+        self.assertFalse(
+            rear_align._improved(
+                dict(yaw=0.0, roll=-0.5, cx=2.0),
+                baseline,
+                short,
+                rear_align.SEARCH["back"],
+            )
+        )
+
+    def test_validation_is_logged_when_the_tune_gate_fails(self):
+        class Cam:
+            def __init__(self):
+                self.T_ego_cam = np.eye(4)
+                self.params = np.zeros(8)
+
+        class Ctx:
+            def __init__(self):
+                self.rig = {"back": Cam()}
+
+        tune = dict(patches=18, lost=0, median_cm=8.0, p90_cm=20.0, cost=21.90, residuals=[], frames={})
+        trial = dict(patches=11, lost=7, median_cm=8.0, p90_cm=18.0, cost=20.03, residuals=[], frames={})
+        validation_base = dict(
+            patches=10, lost=0, median_cm=9.0, p90_cm=22.67, cost=28.01, residuals=[], frames={}
+        )
+        validation_best = dict(
+            patches=10, lost=0, median_cm=9.0, p90_cm=26.40, cost=26.42, residuals=[], frames={}
+        )
+
+        def fake_score(ctx, rows, cam="back", baseline_found=None, cells_by_frame=None):
+            if rows and rows[0]["n"] % 2 == 1:
+                if baseline_found is None:
+                    return validation_base, {}, {}
+                return validation_best, {}, {}
+            if baseline_found is None:
+                return tune, {(2, 0, 0): 8.0}, {2: [(0, 0)]}
+            return trial, {}, {}
+
+        rows = [dict(n=n, t=float(n)) for n in range(2, 8)]
+        printed = []
+        with mock.patch.object(rear_align, "_score", side_effect=fake_score):
+            with mock.patch.object(rear_align, "_apply"):
+                with mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(a)):
+                    report = rear_align.align_camera(Ctx(), "back", rows, "unused-rig.json")
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["validation_baseline"]["cost"], 28.01)
+        self.assertEqual(report["validation_score"]["cost"], 26.42)
+        self.assertEqual(report["validation_score"]["p90_cm"], 26.40)
+        self.assertTrue(any(args and args[1] == "align validation" for args in printed))
+
+
 class BaselineCompare(unittest.TestCase):
     def test_delta_subtracts_the_same_machine_summary(self):
         now = dict(
