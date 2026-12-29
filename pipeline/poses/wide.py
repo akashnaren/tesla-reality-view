@@ -1,27 +1,26 @@
 """Independent RootSIFT cross-lens/time links; never gate validation by the close reprojection."""
 
 from .motion import *
-from ..common.epipolar import epipolar_inliers, pair_seed
+from ..common.epipolar import epipolar_inliers, locked_rng, pair_seed
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
 cv.setNumThreads(1)
 
 
-def knn_ratio(query, train, ratio):
-    """Exact two-neighbour matches. Independent of FLANN trees and of thread order."""
-    if len(query) == 0 or len(train) < 2:
+def flann_index(train, seed):
+    """Kd-tree built from a fixed seed. Search itself does not draw from the RNG."""
+    with locked_rng(seed):
+        return cv.flann_Index(train, dict(algorithm=1, trees=3))
+
+
+def flann_ratio(query, index, ratio, checks):
+    """Two-neighbour ratio test. FLANN returns squared L2, so the threshold is squared."""
+    if len(query) == 0:
         return np.empty(0, int), np.empty(0, int)
-    pairs = cv.BFMatcher(cv.NORM_L2).knnMatch(query, train, k=2)
-    src, dst = [], []
-    for pair in pairs:
-        if len(pair) < 2:
-            continue
-        best, second = pair
-        if best.distance < ratio * second.distance:
-            src.append(best.queryIdx)
-            dst.append(best.trainIdx)
-    return np.asarray(src, int), np.asarray(dst, int)
+    nn, ds = index.knnSearch(query, 2, params={"checks": checks})
+    keep = np.flatnonzero(ds[:, 0] < ratio * ratio * ds[:, 1])
+    return keep, nn[keep, 0]
 
 
 def run():
@@ -141,8 +140,12 @@ def run():
         if dest.exists():
             return
         m = {}
+        if len(F[j]) < 2:
+            np.savez(dest, **m)
+            return
+        idx = flann_index(F[j].astype("f"), pair_seed(j))
         for i in sorted(pairs[j]):
-            a, b = knn_ratio(F[i].astype("f"), F[j].astype("f"), 0.75)
+            a, b = flann_ratio(F[i].astype("f"), idx, 0.75, 20)
             if len(a) < 9:
                 continue
             ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650, seed=pair_seed(i, j))

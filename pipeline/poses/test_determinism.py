@@ -20,7 +20,7 @@ from pipeline.common.cams import CAMS_4
 from pipeline.common.epipolar import epipolar_inliers, pair_seed
 from pipeline.common.rig import Camera
 from pipeline.common.stage_hashes import hash_npz, record_poses, snapshot_alignment_inputs
-from pipeline.poses.wide import knn_ratio
+from pipeline.poses.wide import flann_index, flann_ratio
 
 REPO = Path(__file__).resolve().parents[2]
 SIZE = (640, 480)
@@ -137,13 +137,17 @@ def run_poses(root):
     return hashes
 
 
+# Cross-camera landmark count from main's FLANN matcher on this fixture.
+PRE_CHANGE_CROSS_LANDMARKS = 326
+
+
 class MatchingDeterminism(unittest.TestCase):
-    def test_brute_force_ratio_is_repeatable(self):
+    def test_seeded_flann_ratio_is_repeatable(self):
         rng = np.random.default_rng(4)
         train = rng.random((80, 128), dtype=np.float32)
         query = train[:40] + rng.normal(0, 0.01, (40, 128)).astype(np.float32)
-        first = knn_ratio(query, train, 0.75)
-        second = knn_ratio(query, train, 0.75)
+        first = flann_ratio(query, flann_index(train, pair_seed(3)), 0.75, 20)
+        second = flann_ratio(query, flann_index(train, pair_seed(3)), 0.75, 20)
         np.testing.assert_array_equal(first[0], second[0])
         np.testing.assert_array_equal(first[1], second[1])
         self.assertGreater(len(first[0]), 8)
@@ -181,8 +185,13 @@ class PoseStageDeterminism(unittest.TestCase):
                     else:
                         child.unlink()
             second = run_poses(root)
+            landmarks = len(np.unique(np.load(root / "work/poses/cross-tracks.npz")["id"]))
         self.assertIsNotNone(first["cross_tracks"])
         self.assertIsNotNone(first["offline_poses"])
+        self.assertLessEqual(
+            abs(landmarks - PRE_CHANGE_CROSS_LANDMARKS),
+            0.10 * PRE_CHANGE_CROSS_LANDMARKS,
+        )
         self.assertEqual(first["cross_tracks"], second["cross_tracks"])
         self.assertEqual(first["offline_poses"], second["offline_poses"])
         self.assertEqual(first["offline_fit"], second["offline_fit"])

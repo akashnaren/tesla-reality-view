@@ -2,12 +2,14 @@
 
 import hashlib
 import threading
+from contextlib import contextmanager
 
 import cv2 as cv
 import numpy as np
 
-# OpenCV's USAC/MAGSAC sampler draws from the process-wide RNG. Seed and solve
-# under one lock so concurrent pair matches cannot interleave those draws.
+# OpenCV's USAC/MAGSAC sampler and FLANN kd-tree builder draw from the
+# process-wide RNG. Seed those calls under one lock so concurrent matches
+# cannot interleave the draws.
 _RNG = threading.Lock()
 
 
@@ -15,6 +17,14 @@ def pair_seed(*parts):
     """31-bit seed derived only from the given pair identifiers."""
     digest = hashlib.sha256(repr(tuple(parts)).encode()).digest()
     return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF or 1
+
+
+@contextmanager
+def locked_rng(seed):
+    """Seed OpenCV's process RNG and hold the lock for the caller's RNG use."""
+    with _RNG:
+        cv.setRNGSeed(int(seed))
+        yield
 
 
 def epipolar_inliers(a, b, px, confidence, iterations, seed=None):
