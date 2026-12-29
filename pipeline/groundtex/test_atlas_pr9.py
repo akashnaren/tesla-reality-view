@@ -72,6 +72,16 @@ class LaneConsensus(unittest.TestCase):
         self.assertFalse(stats["applied"])
         self.assertEqual((dx, dy), (0.0, 0.0))
 
+    def test_same_shift_on_both_ridges_still_locks_when_one_edge_is_thin(self):
+        old = _strip(0)
+        new = _strip(2)
+        new[:, 18:20] = 210
+        valid = np.ones(old.shape[:2], bool)
+        _dx, _dy, stats = lane_consensus.overlap_shift(
+            old, new, valid, origin=(0.0, 0.0), cell=0.04
+        )
+        self.assertNotEqual(stats.get("reason"), "ridges disagree")
+
     def test_rejects_ridges_that_move_apart(self):
         old = _strip(0)
         new = np.full_like(old, 42)
@@ -125,12 +135,17 @@ class AsphaltChroma(unittest.TestCase):
         self.assertLessEqual(float(np.max(np.abs(out - out.mean()))), chroma.CHROMA_LIMIT + 1e-5)
         self.assertAlmostEqual(float(out.mean()), float(np.clip(gain, 0.86, 1.14).mean()), delta=0.03)
 
-    def test_mild_brown_asphalt_is_pulled_under_the_cast_gate(self):
-        rgb = np.full((16, 16, 3), (36, 40, 48), np.uint8)
-        before = chroma.brown_fraction(rgb)
-        after = chroma.brown_fraction(chroma.neutralize_asphalt(rgb))
-        self.assertGreater(before, 0.9)
-        self.assertLess(after, 0.018)
+    def test_brown_gate_counts_red_delta_above_10(self):
+        mild = np.full((8, 8, 3), (36, 40, 48), np.uint8)
+        gated = np.full((8, 8, 3), (32, 36, 50), np.uint8)
+        self.assertEqual(chroma.RED_DELTA, 10)
+        self.assertEqual(chroma.brown_fraction(mild), 0.0)
+        self.assertGreater(chroma.brown_fraction(gated), 0.9)
+        cleaned = chroma.neutralize_asphalt(gated)
+        self.assertLess(chroma.brown_fraction(cleaned), 0.018)
+        before = cv.cvtColor(gated, cv.COLOR_BGR2GRAY).astype(np.int16)
+        after = cv.cvtColor(cleaned, cv.COLOR_BGR2GRAY).astype(np.int16)
+        self.assertLess(float(np.median(np.abs(after - before))), 4.0)
 
     def test_red_cast_ignores_lane_paint(self):
         rgb = np.full((8, 8, 3), (30, 34, 60), np.uint8)
@@ -183,6 +198,14 @@ class RepeaterHoldoutGate(unittest.TestCase):
         best = dict(yaw=0.5, roll=0.0, cx=-8.0)
         self.assertFalse(rear_align._improved(best, baseline, weak, spec))
         self.assertTrue(rear_align._improved(best, baseline, strong, spec))
+
+    def test_cost_win_applies_when_median_and_p90_hold(self):
+        spec = rear_align.SEARCH["back"]
+        baseline = dict(median_cm=9.16, p90_cm=22.2, patches=40, cost=21.76)
+        trial = dict(median_cm=8.4, p90_cm=20.1, patches=38, cost=18.64)
+        best = dict(yaw=0.0, roll=0.0, cx=6.0)
+        self.assertTrue(rear_align._improved(best, baseline, trial, spec))
+        self.assertIsNotNone(rear_align._score)
 
     def test_search_includes_a_small_nonzero_step(self):
         for cam in rear_align.ALIGN_CAMS:

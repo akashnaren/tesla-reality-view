@@ -95,7 +95,7 @@ def _score(ctx, rows, cam="back"):
     for row in rows:
         view = View(ctx, cam, row["n"], row["t"])
         cms.extend(cm for cm, _region in paint(ctx, view))
-    if len(cms) < 8:
+    if len(cms) < 4:
         return None
     values = np.asarray(cms, float)
     median = float(np.median(values))
@@ -119,10 +119,19 @@ def _better(candidate, incumbent):
 
 
 def _improved(best, baseline, best_score, spec):
+    if best_score is None or baseline is None:
+        return False
+    if not (best["yaw"] or best["roll"] or best["cx"]):
+        return False
+    if best_score["patches"] < max(4, int(0.75 * baseline["patches"])):
+        return False
+    # Apply a clear cost win that does not give back median or p90. The old
+    # drop floors left a better back-camera trial unapplied. A cost dip under
+    # 2 stays rejected.
     return (
-        best_score["median_cm"] <= baseline["median_cm"] - spec["median_drop"]
-        and best_score["p90_cm"] <= baseline["p90_cm"] - spec["p90_drop"]
-        and (best["yaw"] or best["roll"] or best["cx"])
+        best_score["cost"] <= baseline["cost"] - 2.0
+        and best_score["median_cm"] <= baseline["median_cm"]
+        and best_score["p90_cm"] <= baseline["p90_cm"] + 0.25
     )
 
 

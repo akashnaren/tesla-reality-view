@@ -1059,9 +1059,7 @@ def integrate(canvas, obs, r, chunk):
             lo,
             hi,
         )
-        # Keep the PR #8 luminance match. Dark-gain mixing toward 1 left the
-        # start of the drive unmatched and showed up as along-track bands.
-        r["gain"] = chroma.bound_chroma(0.82 * gain + 0.18).tolist()
+        r["gain"] = (0.82 * gain + 0.18).tolist()
         rgb = np.uint8(np.clip(rgb * np.array(r["gain"]) + 0.5, 0, 255))
     # Agreeing second observation also admits flat non-road regions. Semantic road
     # already carries the fitted ground prior or comes from the actual exposed pixels.

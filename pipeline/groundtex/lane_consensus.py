@@ -11,7 +11,9 @@ import cv2 as cv
 import numpy as np
 
 CELL = 0.04  # metres per coarse-canvas pixel
-MAX_LATERAL_M = 0.12
+MAX_LATERAL_M = 0.16
+RIDGE_AGREE_M = 0.05
+MATCH_M = 0.70
 MIN_LATERAL_M = 0.012
 MAX_ALONG_M = 0.06
 MIN_RIDGE_PX = 18
@@ -55,6 +57,11 @@ def ridge_laterals(rgb, valid, origin, cell, along_axis, left_axis):
     return np.stack((along, lateral), -1).astype(np.float32)
 
 
+def _center(group):
+    """Ridge centre. The median ignores a one-sided edge sample."""
+    return float(np.median(group))
+
+
 def _median_shift(old_ridges, new_ridges):
     """Median lateral disagreement of matching ridges, or None."""
     if len(old_ridges) == 0 or len(new_ridges) == 0:
@@ -63,18 +70,19 @@ def _median_shift(old_ridges, new_ridges):
     new_groups = _clusters(new_ridges[:, 1])
     if not old_groups or not new_groups:
         return None
-    if len(old_groups) != len(new_groups):
-        # One strip may only see a single line. Match by nearest median.
-        deltas = []
-        for group in new_groups:
-            target = min(old_groups, key=lambda g: abs(float(np.median(g) - np.median(group))))
-            deltas.append(float(np.median(target) - np.median(group)))
-        return float(np.median(deltas)), deltas
-    old_groups = sorted(old_groups, key=lambda g: float(np.median(g)))
-    new_groups = sorted(new_groups, key=lambda g: float(np.median(g)))
-    deltas = [
-        float(np.median(a) - np.median(b)) for a, b in zip(old_groups, new_groups)
-    ]
+    unused = list(old_groups)
+    deltas = []
+    alongs = []
+    for group in sorted(new_groups, key=_center):
+        if not unused:
+            break
+        target = min(unused, key=lambda g: abs(_center(g) - _center(group)))
+        if abs(_center(target) - _center(group)) > MATCH_M:
+            continue
+        unused.remove(target)
+        deltas.append(_center(target) - _center(group))
+    if not deltas:
+        return None
     return float(np.median(deltas)), deltas
 
 
@@ -95,17 +103,23 @@ def overlap_shift(old, rgb, valid, origin, cell=CELL, along_axis=(0.0, 1.0), lef
     lateral, deltas = matched
     stats["ridges"] = len(deltas)
     stats["lateral_m"] = round(lateral, 4)
-    if len(deltas) >= 2 and abs(deltas[0] - deltas[1]) > 0.05:
+    if len(deltas) >= 2 and max(deltas) - min(deltas) > RIDGE_AGREE_M:
         stats["reason"] = "ridges disagree"
+        stats["delta_span_m"] = round(max(deltas) - min(deltas), 4)
         return 0.0, 0.0, stats
     along = 0.0
     if len(old_r) and len(new_r):
         along = float(np.median(old_r[:, 0]) - np.median(new_r[:, 0]))
     stats["along_m"] = round(along, 4)
-    if abs(lateral) < MIN_LATERAL_M or abs(lateral) > MAX_LATERAL_M:
-        stats["reason"] = "lateral outside gate"
+    if abs(lateral) < MIN_LATERAL_M:
+        stats["reason"] = "lateral below gate"
         return 0.0, 0.0, stats
-    if abs(along) > MAX_ALONG_M:
+    if abs(lateral) > MAX_LATERAL_M:
+        stats["reason"] = "lateral above gate"
+        return 0.0, 0.0, stats
+    # A partial dash moves the paint median along the road even when the line
+    # itself has not slid. Reject only a clear along-track slide.
+    if abs(along) > MAX_ALONG_M and abs(along) > abs(lateral) + 0.04:
         stats["reason"] = "along-track disagreement"
         return 0.0, 0.0, stats
     left = np.asarray(left_axis, float)
