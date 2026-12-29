@@ -1,9 +1,11 @@
 """Path-escape and work-root guards. Temp dirs only."""
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from pipeline.storage.paths import (
     PathEscape,
@@ -15,9 +17,18 @@ from pipeline.storage.paths import (
     is_protected,
     refuse_bot_box_root,
     run_dir,
+    safe_append,
+    safe_mkdir,
+    safe_read_text,
+    safe_write_text,
     unlink_contained,
     validate_run_id,
 )
+
+RUN_DIR = Path(__file__).resolve().parents[1] / "run"
+if str(RUN_DIR) not in sys.path:
+    sys.path.insert(0, str(RUN_DIR))
+from transactions import lock  # noqa: E402
 
 
 class PathGuards(unittest.TestCase):
@@ -123,6 +134,79 @@ class PathGuards(unittest.TestCase):
         with self.assertRaises(PathEscape):
             unlink_contained(frames / "0001.png", self.run)
         self.assertEqual(victim.read_bytes(), b"outside-frame")
+
+    def test_exclusive_replace_rename_stays_on_opened_directory(self):
+        export = self.run / "export"
+        export.mkdir()
+        dest = export / "final.mp4"
+        outside = Path(self.tmp.name) / "Downloads"
+        outside.mkdir()
+        real_rename = os.rename
+        swapped = {"done": False}
+
+        def swap_then_rename(src, dst, **kwargs):
+            if not swapped["done"]:
+                swapped["done"] = True
+                real_rename(export, self.run / "export-real")
+                export.symlink_to(outside, target_is_directory=True)
+            return real_rename(src, dst, **kwargs)
+
+        with mock.patch("os.rename", side_effect=swap_then_rename):
+            exclusive_replace_bytes(dest, b"escaped-bytes", self.run)
+        self.assertFalse((outside / "final.mp4").exists())
+        self.assertEqual(
+            (self.run / "export-real" / "final.mp4").read_bytes(),
+            b"escaped-bytes",
+        )
+
+    def test_safe_write_refuses_symlink_and_hard_link_append(self):
+        outside = Path(self.tmp.name) / "outside-log.txt"
+        outside.write_text("keep-outside")
+        link = self.run / "stage.log"
+        link.symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            safe_write_text(link, "overwritten-by-stage", self.run)
+        self.assertEqual(outside.read_text(), "keep-outside")
+        link.unlink()
+        os.link(outside, link)
+        with self.assertRaises(PathEscape):
+            with safe_append(link, self.run) as handle:
+                handle.write("append-through-hard-link")
+        self.assertEqual(outside.read_text(), "keep-outside")
+
+    def test_safe_mkdir_refuses_symlink_directory(self):
+        outside = Path(self.tmp.name) / "outside-logs"
+        outside.mkdir()
+        (self.run / "logs").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            safe_mkdir(self.run / "logs", self.run)
+        self.assertTrue((self.run / "logs").is_symlink())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_safe_read_refuses_symlink(self):
+        outside = Path(self.tmp.name) / "stolen.json"
+        outside.write_text('{"stolen": true}')
+        link = self.run / "by-name.json"
+        link.symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            safe_read_text(link, self.run)
+
+    def test_runner_lock_refuses_symlink_and_hard_link(self):
+        outside = Path(self.tmp.name) / "outside-lock.txt"
+        outside.write_text("keep-lock")
+        lock_path = self.run / "runner.lock"
+        os.link(outside, lock_path)
+        with self.assertRaises(PathEscape):
+            with lock(lock_path, False, {"pid": 1}, drive="demo"):
+                pass
+        self.assertEqual(outside.read_text(), "keep-lock")
+        lock_path.unlink()
+        lock_path.symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            with lock(lock_path, False, {"pid": 1}, drive="demo"):
+                pass
+        self.assertEqual(outside.read_text(), "keep-lock")
+        self.assertTrue(lock_path.is_symlink())
 
     def test_non_default_work_root_requires_storage_test_flag(self):
         with self.assertRaises(PathEscape):

@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from raw import ingest, inventory, write
+from safe_write import safe_binary_write, safe_copy
 
 HOME = Path(os.environ["RS_INSTALL"])
 ROOT = Path.cwd()
@@ -111,7 +112,7 @@ def tracking():
     if exe.is_file():
         out = Path("work/movers/photo-full-native/semantics/classify")
         out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(exe, out)
+        safe_copy(exe, out)
     mod("movers.packets", "--all")
     for k in ["handoff", "footprint", "motion"]:
         mod("movers." + k)
@@ -126,7 +127,7 @@ def tracking():
     if any(h["confirm"] is not None for h in candidates):
         mod("movers.semantics")
     else:
-        with (path / "semantics.pickle").open("wb") as f:
+        with safe_binary_write(path / "semantics.pickle") as f:
             pickle.dump({}, f)
     mod("movers.filter")
 
@@ -180,7 +181,7 @@ def road():
                     f"{stem} {c}: insufficient or inconsistent fresh road transfer, max {max(es, default=None)} px"
                 )
             per[c] = float(max(es))
-        shutil.copy2(p, Path("poses") / (stem + ".npz"))
+        safe_copy(p, Path("poses") / (stem + ".npz"))
         print(stem, per, flush=True)
     mod("road.field")
 
@@ -202,7 +203,7 @@ def bake_movers():
     mod("movers.skin")
     dst = Path("scene/live-v5-movers-v4")
     shutil.copytree(dst / "objects", "work/run/objects", dirs_exist_ok=True)
-    shutil.copy2(dst / "objects.json", "work/run/objects.json")
+    safe_copy(dst / "objects.json", "work/run/objects.json")
 
 
 def settle(path):
@@ -247,7 +248,7 @@ def publish(src, objs, atlas, tier):
     )
     shutil.copytree(atlas, out / "ground")
     shutil.copytree(objs / "objects", out / "objects")
-    shutil.copy2(objs / "objects.json", out / "objects.json")
+    safe_copy(objs / "objects.json", out / "objects.json")
     settle(out / "objects.json")
     cache(out)
     mp = read(out / "map.json")
@@ -344,7 +345,7 @@ def reconstruct(stage):
         for s in ("tracks", "wide", "causal", "offline"):
             mod("poses." + s)
         for s in ("ego", "ego_causal"):
-            shutil.copy2(f"poses/{s}.npz", f"poses/{s}_v1.npz")
+            safe_copy(f"poses/{s}.npz", f"poses/{s}_v1.npz")
         record_poses()
     elif stage == "road":
         road()

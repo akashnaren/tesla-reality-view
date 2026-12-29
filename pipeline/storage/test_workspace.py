@@ -253,6 +253,45 @@ class Workspace(unittest.TestCase):
             load_manifest(result["path"])
         self.assertEqual(outside.read_text(), '{"run_id":"demo","status":"encoded","files":[]}\n')
 
+    def test_prepare_run_refuses_symlink_logs_directory(self):
+        result = prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        logs = result["path"] / "logs"
+        logs.rmdir()
+        outside = Path(self.tmp.name) / "outside-logs"
+        outside.mkdir()
+        logs.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            prepare_run(
+                "demo",
+                footage=self.footage,
+                root=self.root,
+                usage=ok_usage(),
+                estimated_working_space=1,
+            )
+        self.assertTrue(logs.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_symlink_index_is_refused(self):
+        self.root.mkdir()
+        outside = Path(self.tmp.name) / "stolen-index.json"
+        outside.write_text('{"stolen": true}\n')
+        (self.root / "by-name.json").symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            prepare_run(
+                "demo",
+                footage=self.footage,
+                root=self.root,
+                usage=ok_usage(),
+                estimated_working_space=1,
+            )
+        self.assertEqual(outside.read_text(), '{"stolen": true}\n')
+
     def test_l2_source_scan_does_not_follow_dir_symlink(self):
         outside = Path(self.tmp.name) / "outside-clips"
         outside.mkdir()

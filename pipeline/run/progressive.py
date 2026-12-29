@@ -31,6 +31,7 @@ from drive import (
     exclusions,
 )
 from clips import schedule
+from pipeline.storage.paths import safe_append, safe_mkdir, safe_write_text
 
 
 def link(src, dst):
@@ -142,6 +143,7 @@ def advance(base, root, env, m, manifest, lease, args, select):
         if args.only in FULL and FULL.index(k) < FULL.index(args.only):
             raise ValueError(f"{label}: prerequisite missing or changed")
         log = base / "logs" / f"{time.time_ns()}-{label}.log"
+        safe_mkdir(base / "logs", base)
         r = dict(
             status="waiting",
             key=key,
@@ -190,8 +192,11 @@ def advance(base, root, env, m, manifest, lease, args, select):
                 )
                 r.pop("blockers", None)
                 atomic_json(manifest, m)
-                with log.open("w") as f:
-                    print("$", shlex.join(list(map(str, cmd))), file=f, flush=True)
+                safe_write_text(
+                    log, "$ " + shlex.join(list(map(str, cmd))) + "\n", base
+                )
+                with safe_append(log, base) as f:
+                    f.flush()
                     child = subprocess.Popen(
                         cmd,
                         cwd=place,

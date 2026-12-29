@@ -40,7 +40,13 @@ from pipeline.common.render_target import require_render_host
 from pipeline.storage.config import cache_home, load_config as load_storage_config
 from pipeline.storage.disk import DiskPressureStop
 from pipeline.storage.manifest import refresh_manifest
-from pipeline.storage.paths import iter_files_nofollow
+from pipeline.storage.paths import (
+    iter_files_nofollow,
+    safe_append,
+    safe_mkdir,
+    safe_read_text,
+    safe_write_text,
+)
 from pipeline.storage.workspace import (
     locate_run,
     mark_encoded,
@@ -142,7 +148,10 @@ ART = {
 
 
 def read(p):
-    return json.loads(Path(p).read_text())
+    p = Path(p)
+    if p.is_symlink():
+        raise ValueError(f"refusing to read a symlink: {p}")
+    return json.loads(p.read_text())
 
 
 def stamp():
@@ -703,7 +712,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                     f"{k}: prerequisite missing or stale; resume without --from/--only"
                 )
             log = base / "logs" / f"{time.time_ns()}-{k}.log"
-            log.parent.mkdir(exist_ok=True)
+            safe_mkdir(base / "logs", base)
             cmd = [str(py), str(HERE / "stages.py"), k]
             if k == "inventory":
                 cmd += [str(src), json.dumps(a.window)]
@@ -724,7 +733,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                     f: prev.get(f)
                     for f in ("status", "owner", "generation", "log", "queued")
                 }
-            log.write_text(shlex.join(cmd) + "\n")
+            safe_write_text(log, shlex.join(cmd) + "\n", base)
             rec[k] = r
             dump(p, m)
             for later in (PREVIEW + FULL)[i + 1 :]:
@@ -765,7 +774,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                                 str(j["pid"]) for j in busy
                             )
                             if busy != r.get("blockers"):
-                                with log.open("a") as f:
+                                with safe_append(log, base) as f:
                                     print(stamp(), r["detail"], file=f)
                             r["blockers"] = busy
                             dump(p, m)
@@ -777,7 +786,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                     )
                     dump(p, m)
                     print(k, shlex.join(cmd), "log", log, flush=True)
-                    with log.open("a") as f:
+                    with safe_append(log, base) as f:
                         f.flush()
                         child = subprocess.Popen(
                             cmd,
@@ -846,7 +855,9 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
                         r["warnings"] = measured["warnings"]
                 r["commands_run"] = [
                     line[2:]
-                    for line in log.read_text(errors="replace").splitlines()
+                    for line in safe_read_text(
+                        log, base, errors="replace"
+                    ).splitlines()
                     if line.startswith("$ ")
                 ]
                 r.update(

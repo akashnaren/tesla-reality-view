@@ -18,6 +18,8 @@ from pipeline.storage.paths import (
     default_runs_root,
     exclusive_replace_bytes,
     iter_files_nofollow,
+    safe_mkdir,
+    safe_read_text,
     validate_run_id,
 )
 
@@ -31,9 +33,11 @@ def index_path(root):
 
 def read_index(root):
     path = index_path(root)
+    if path.is_symlink():
+        raise PathEscape(f"run index must not be a symlink: {path}")
     if not path.is_file():
         return {}
-    return json.loads(path.read_text())
+    return json.loads(safe_read_text(path, root))
 
 
 def write_index(root, index):
@@ -85,7 +89,7 @@ def prepare_run(
         raise PathEscape(f"run directory must not be a symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
     contain_run(runs, run_id)
-    (path / "logs").mkdir(exist_ok=True)
+    safe_mkdir(path / "logs", path)
     clips = source_clip_paths(footage) if footage else []
     if manifest_exists(path):
         manifest = load_manifest(path)

@@ -1,8 +1,10 @@
 """Path guards for the render work root. Fail closed: no `..`, no symlinks."""
 
+import contextlib
 import os
 import re
 import secrets
+import stat
 from pathlib import Path
 
 from pipeline.storage.config import expand_user_path, load_config, work_root
@@ -205,39 +207,108 @@ def _open_dir_nofollow(path):
     return os.open(str(path), flags)
 
 
+def _raise_open_error(exc, path):
+    if isinstance(exc, FileNotFoundError):
+        raise exc
+    raise PathEscape(f"refusing unsafe path {path}: {exc}") from exc
+
+
+def open_parent_nofollow(path, root):
+    """Open the parent directory of path by walking from root with O_NOFOLLOW.
+
+    Returns (dir_fd, leaf_name). The caller must close dir_fd. Later openat and
+    renameat calls stay on this directory inode if the path is swapped.
+    """
+    path = Path(path)
+    root = Path(root)
+    contain_path(path, root)
+    root_abs = abspath(root)
+    path_abs = abspath(path)
+    rel = path_abs.relative_to(root_abs)
+    parts = rel.parts
+    if not parts:
+        raise PathEscape(f"path has no leaf under work root: {path}")
+    dir_fd = _open_dir_nofollow(root_abs)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except OSError as exc:
+        os.close(dir_fd)
+        _raise_open_error(exc, path)
+    return dir_fd, parts[-1]
+
+
+def _lstat_at(dir_fd, name):
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _refuse_unsafe_leaf(st, path, *, allow_missing=True):
+    if st is None:
+        if allow_missing:
+            return
+        raise PathEscape(f"missing file refused: {path}")
+    if stat.S_ISLNK(st.st_mode):
+        raise PathEscape(f"symlink refused: {path}")
+    if stat.S_ISDIR(st.st_mode):
+        raise PathEscape(f"directory refused: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PathEscape(f"non-regular file refused: {path}")
+
+
+def _refuse_multiply_linked(st, path):
+    if st is not None and st.st_nlink != 1:
+        raise PathEscape(f"multiply linked file refused: {path}")
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+    os.fsync(fd)
+
+
 def exclusive_replace_bytes(dest, data, root):
     """Write a new inode in the checked directory, then replace the dest name.
 
-    Never opens an existing destination inode, so a hard link or a swapped
-    symlink cannot redirect the write.
+    Creates the temp file and renames it with dir_fd, so a swapped parent path
+    cannot redirect the write. Never opens an existing destination inode.
+    A hard-linked dest name is replaced; the other inode is left unchanged.
+    A symlink dest is refused.
     """
     dest = Path(dest)
     root = Path(root)
-    contain_path(dest.parent, root)
-    refuse_symlink(dest.parent, "destination directory")
-    if dest.exists() and dest.is_dir() and not dest.is_symlink():
-        raise PathEscape(f"refusing to replace a directory: {dest}")
-    tmp_name = f".{dest.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    tmp = dest.parent / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(str(tmp), flags, 0o600)
+    dir_fd, name = open_parent_nofollow(dest, root)
+    tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = None
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    except Exception:
+        _refuse_unsafe_leaf(_lstat_at(dir_fd, name), dest)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        _write_all(fd, data)
         os.close(fd)
+        fd = None
+        os.rename(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except Exception:
+        if fd is not None:
+            os.close(fd)
         try:
-            os.unlink(str(tmp))
+            os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
         raise
-    os.close(fd)
-    contain_path(dest.parent, root)
-    refuse_symlink(dest.parent, "destination directory")
-    os.replace(str(tmp), str(dest))
+    finally:
+        os.close(dir_fd)
     return dest
 
 
@@ -245,7 +316,210 @@ def exclusive_replace_copy(src, dest, root):
     src = Path(src)
     if src.is_symlink() or not src.is_file():
         raise PathEscape(f"copy source must be a real file: {src}")
-    return exclusive_replace_bytes(dest, src.read_bytes(), root)
+    src_fd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(src_fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(src_fd)
+    return exclusive_replace_bytes(dest, b"".join(chunks), root)
+
+
+def safe_write_bytes(dest, data, root):
+    """One content-write helper: exclusive new inode, refuse symlink dest."""
+    return exclusive_replace_bytes(dest, data, root)
+
+
+def safe_write_text(dest, text, root, encoding="utf-8"):
+    return safe_write_bytes(dest, text.encode(encoding), root)
+
+
+def safe_read_bytes(path, root):
+    """Read a regular file without following a symlink or a swapped parent."""
+    path = Path(path)
+    dir_fd, name = open_parent_nofollow(path, root)
+    fd = None
+    try:
+        st = _lstat_at(dir_fd, name)
+        _refuse_unsafe_leaf(st, path, allow_missing=False)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        opened = os.fstat(fd)
+        _refuse_unsafe_leaf(opened, path, allow_missing=False)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        _raise_open_error(exc, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def safe_read_text(path, root, encoding="utf-8", errors="strict"):
+    return safe_read_bytes(path, root).decode(encoding, errors)
+
+
+def safe_mkdir(path, root):
+    """Create path as a real directory. Refuse a symlink at any component."""
+    path = Path(path)
+    root = Path(root)
+    root_abs = abspath(root)
+    path_abs = abspath(path)
+    if path_abs != root_abs:
+        contain_path(path.parent, root)
+    if path_abs == root_abs:
+        refuse_symlink(root_abs, "work root")
+        if not root_abs.exists():
+            root_abs.mkdir(parents=True, exist_ok=True)
+        refuse_symlink(root_abs, "work root")
+        return path_abs
+    contain_path(path, root)
+    parts = path_abs.relative_to(root_abs).parts
+    dir_fd = _open_dir_nofollow(root_abs)
+    try:
+        for part in parts:
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                _raise_open_error(exc, path)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    finally:
+        os.close(dir_fd)
+    return path_abs
+
+
+def _open_regular_at(dir_fd, name, flags, path, mode=0o600):
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+    except OSError as exc:
+        _raise_open_error(exc, path)
+    try:
+        st = os.fstat(fd)
+        _refuse_unsafe_leaf(st, path, allow_missing=False)
+        _refuse_multiply_linked(st, path)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def safe_open_lock(path, root):
+    """Open a lock file in place. Refuse a symlink or a multiply linked inode.
+
+    The lock inode is kept: flock is held on this descriptor. The receipt write
+    must not follow a link or share an inode with a file outside the run.
+    """
+    path = Path(path)
+    dir_fd, name = open_parent_nofollow(path, root)
+    try:
+        st = _lstat_at(dir_fd, name)
+        if st is not None:
+            _refuse_unsafe_leaf(st, path, allow_missing=False)
+            _refuse_multiply_linked(st, path)
+            flags = os.O_RDWR
+        else:
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+        try:
+            return _open_regular_at(dir_fd, name, flags, path)
+        except PathEscape:
+            if st is not None:
+                raise
+            st = _lstat_at(dir_fd, name)
+            _refuse_unsafe_leaf(st, path, allow_missing=False)
+            _refuse_multiply_linked(st, path)
+            return _open_regular_at(dir_fd, name, os.O_RDWR, path)
+    finally:
+        os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def safe_append(path, root):
+    """Append to a run file. Refuse a symlink or a multiply linked inode."""
+    path = Path(path)
+    dir_fd, name = open_parent_nofollow(path, root)
+    fd = None
+    try:
+        st = _lstat_at(dir_fd, name)
+        if st is None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
+        else:
+            _refuse_unsafe_leaf(st, path, allow_missing=False)
+            _refuse_multiply_linked(st, path)
+            flags = os.O_WRONLY | os.O_APPEND
+        fd = _open_regular_at(dir_fd, name, flags, path)
+        with os.fdopen(fd, "a") as handle:
+            fd = None
+            yield handle
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def safe_open_write(path, root):
+    """Write a new inode, then replace the dest name when the writer finishes."""
+    path = Path(path)
+    dir_fd, name = open_parent_nofollow(path, root)
+    tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = None
+    try:
+        _refuse_unsafe_leaf(_lstat_at(dir_fd, name), path)
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def write_root_for(path):
+    """Prefer RS when the path sits in the stage workspace, else the parent dir."""
+    path_abs = abspath(path)
+    rs = os.environ.get("RS")
+    if rs:
+        root = abspath(rs)
+        if path_abs == root or _is_relative_to(path_abs, root):
+            return root
+    return path_abs.parent
 
 
 def unlink_contained(path, root, *, allow_leaf_symlink=True):

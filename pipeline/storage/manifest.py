@@ -10,6 +10,7 @@ from pipeline.storage.paths import (
     contain_path,
     exclusive_replace_bytes,
     is_under,
+    safe_read_text,
 )
 
 MANIFEST_NAME = "run-manifest.json"
@@ -47,7 +48,7 @@ def load_manifest(run_path):
         raise PathEscape(f"run manifest must not be a symlink: {path}")
     if not path.is_file():
         raise FileNotFoundError(path)
-    return json.loads(path.read_text())
+    return json.loads(safe_read_text(path, run_path))
 
 
 def save_manifest(run_path, manifest):

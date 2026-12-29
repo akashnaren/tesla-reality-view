@@ -1,7 +1,7 @@
 """Unattended v5 extension path, using only this window's poses, masks and depth."""
 
 from pathlib import Path
-import shutil
+from safe_write import safe_copy
 from stages import mod, read, write
 
 
@@ -10,8 +10,8 @@ def fit(chunk, a, b, env):
     meta = chunk.resolve() / "metadata"
     meta.mkdir()
     for f in ("drive.json", "rig.json"):
-        shutil.copy2(Path("scene/road-stitched-v2") / f, meta / f)
-    shutil.copy2("scene/live-v4/sky.jpg", meta / "sky.jpg")
+        safe_copy(Path("scene/road-stitched-v2") / f, meta / f)
+    safe_copy("scene/live-v4/sky.jpg", meta / "sky.jpg")
     env = dict(
         env,
         STITCH_V5_WORK=str(work),
