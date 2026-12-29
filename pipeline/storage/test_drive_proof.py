@@ -77,7 +77,8 @@ class DriveProof(unittest.TestCase):
         self.assertEqual(len(manifest["drive_proofs"]), 1)
         self.assertEqual(manifest["drive_proofs"][0]["filename"], "final.mp4")
         self.assertTrue(self.local.is_file())
-        self.assertEqual(manifest["status"], "drive_verified")
+        self.assertEqual(manifest["status"], "drive_unverified")
+        self.assertFalse(record["verified"])
 
     def test_wrong_parent_aborts(self):
         with self.assertRaises(DriveProofError):
@@ -145,6 +146,29 @@ class DriveProof(unittest.TestCase):
         with self.assertRaises(ValueError):
             prove_run("../demo", self.meta(), root=self.root)
         self.assertTrue(self.local.is_file())
+
+    def test_metadata_only_proof_is_unverified(self):
+        record = verify_drive_proof(self.run, self.meta(), config=self.cfg)
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["verification"], "unverified")
+        checked = reverify_stored_proof(self.run, config=self.cfg)
+        self.assertFalse(checked["verified"])
+
+    def test_live_fetch_marks_proof_verified(self):
+        def fetcher(file_id):
+            self.assertEqual(file_id, "drive-file-1")
+            return {
+                "id": "drive-file-1",
+                "size": self.hashes["size"],
+                "md5Checksum": self.hashes["md5"],
+            }
+
+        record = verify_drive_proof(
+            self.run, self.meta(), config=self.cfg, fetcher=fetcher
+        )
+        self.assertTrue(record["verified"])
+        checked = reverify_stored_proof(self.run, config=self.cfg, fetcher=fetcher)
+        self.assertTrue(checked["verified"])
 
 
 if __name__ == "__main__":
