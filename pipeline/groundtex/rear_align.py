@@ -245,6 +245,11 @@ def align_camera(ctx, cam_name, rows, rig_path):
     return report
 
 
+def repeater_align_enabled():
+    """Repeater search stays off unless GT_REPEATER_ALIGN=1. Main aligns back only."""
+    return os.getenv("GT_REPEATER_ALIGN") == "1"
+
+
 def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/rig.json"):
     atlas = Path(atlas)
     state = Path(state)
@@ -265,7 +270,7 @@ def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/ri
     ctx = Context(atlas, (640, 480))
     reports = {}
     # Main aligns only the backup camera. Repeater search is off unless asked.
-    cams = ALIGN_CAMS if os.getenv("GT_REPEATER_ALIGN") == "1" else ("back",)
+    cams = ALIGN_CAMS if repeater_align_enabled() else ("back",)
     for cam_name in cams:
         if cam_name not in rig:
             reports[cam_name] = dict(applied=False, reason="camera missing", cam=cam_name)

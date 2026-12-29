@@ -922,6 +922,100 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
     return True
 
 
+def dilate_opaque_color(bgr, alpha, radius=6):
+    """Copy opaque asphalt color into the partial-alpha edge before mixing.
+
+    Export stores straight color. Scoring premultiplies, resizes, then divides
+    by alpha, so a brown edge texel bleeds into the sampled color. Paint is
+    left where it is, and paint is not copied onto asphalt.
+    """
+    out = np.array(bgr, copy=True)
+    alpha = np.asarray(alpha)
+    opaque = alpha > 250
+    edge = (alpha > 0) & (alpha <= 250)
+    if not edge.any() or not opaque.any():
+        return out
+    dist, lab = cv.distanceTransformWithLabels(
+        (~opaque).astype(np.uint8), cv.DIST_L2, 5, labelType=cv.DIST_LABEL_PIXEL
+    )
+    ys, xs = np.nonzero(opaque)
+    lut_y = np.zeros(int(lab.max()) + 1, np.int32)
+    lut_x = np.zeros(int(lab.max()) + 1, np.int32)
+    lut_y[lab[opaque]] = ys
+    lut_x[lab[opaque]] = xs
+    gray = cv.cvtColor(out, cv.COLOR_BGR2GRAY)
+    ey, ex = np.nonzero(edge & (dist <= radius) & (gray <= chroma.PAINT_GRAY))
+    if len(ey) == 0:
+        return out
+    sy = lut_y[lab[ey, ex]]
+    sx = lut_x[lab[ey, ex]]
+    src_ok = gray[sy, sx] <= chroma.PAINT_GRAY
+    out[ey[src_ok], ex[src_ok]] = out[sy[src_ok], sx[src_ok]]
+    return out
+
+
+def match_repeater_exposure(bgr, labels, obs, radius=16):
+    """Match repeater asphalt brightness to the neighboring owner at a cut.
+
+    Repeater alignment stays off. This only scales asphalt luminance beside a
+    cut that touches a repeater, including right|right. Paint is unchanged.
+    """
+    labels = np.asarray(labels)
+    out = np.asarray(bgr, np.float32).copy()
+    if labels.size == 0 or not obs:
+        return np.asarray(bgr)
+    cams = [""] + [row.get("cam", "") for row in obs]
+    seam = np.zeros(labels.shape, bool)
+    seam[:, 1:] |= labels[:, 1:] != labels[:, :-1]
+    seam[1:, :] |= labels[1:, :] != labels[:-1, :]
+    seam &= labels > 0
+    if not seam.any():
+        return np.asarray(bgr)
+    gray = cv.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv.COLOR_BGR2GRAY)
+    paint = cv.dilate((gray > chroma.PAINT_GRAY).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    logy = np.log(gray.astype(np.float32) + 4.0)
+    asphalt = (labels > 0) & ~paint & (gray >= chroma.ASPHALT_MIN) & (gray <= chroma.PAINT_GRAY)
+    owners = [int(v) for v in np.unique(labels[labels > 0])]
+    for oid in owners:
+        if oid >= len(cams):
+            continue
+        mine = labels == oid
+        # Distance grows inward from this owner's boundary.
+        inward = cv.distanceTransform(mine.astype(np.uint8), cv.DIST_L2, 5)
+        near = mine & asphalt & (inward > 0) & (inward <= radius)
+        if int(near.sum()) < 12:
+            continue
+        # Neighbor asphalt on the other side of this owner's cut.
+        outward = cv.distanceTransform((~mine).astype(np.uint8), cv.DIST_L2, 5)
+        other = asphalt & ~mine & (outward <= radius)
+        if int(other.sum()) < 12:
+            continue
+        other_ids = [int(v) for v in np.unique(labels[other])]
+        repeater_cut = cams[oid] in ("left_repeater", "right_repeater") or any(
+            oid_b < len(cams) and cams[oid_b] in ("left_repeater", "right_repeater") for oid_b in other_ids
+        )
+        if not repeater_cut:
+            continue
+        delta = float(np.median(logy[other]) - np.median(logy[near]))
+        both_repeaters = cams[oid] in ("left_repeater", "right_repeater") and all(
+            oid_b < len(cams) and cams[oid_b] in ("left_repeater", "right_repeater") for oid_b in other_ids
+        )
+        if cams[oid] not in ("left_repeater", "right_repeater") and not both_repeaters:
+            # The non-repeater side stays put. The repeater owner is corrected
+            # when its own id is visited.
+            continue
+        if both_repeaters:
+            delta *= 0.5
+        gain = float(np.clip(np.exp(delta), 0.88, 1.12))
+        if abs(gain - 1.0) < 0.005:
+            continue
+        weight = np.clip(1.0 - inward / float(radius), 0, 1)
+        apply = mine & ~paint & (labels > 0)
+        scale = 1.0 + (gain - 1.0) * weight
+        out[apply] *= scale[apply, None]
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
 def feather_strip(rgb, labels, other, radius=6):
     """Multi-band blend across ownership cuts. Paint stays with its owner."""
     seam = np.zeros(labels.shape, bool)
@@ -1204,12 +1298,16 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
             take = band & (nearest == oid)
             other[take] = owner_rgb[oid][take]
         out[:, :, :3] = feather_strip(out[:, :, :3], labels, other, radius=10)
+    out[:, :, :3] = dilate_opaque_color(out[:, :, :3], out[:, :, 3])
     if TRACK_GAIN is not None:
         gain = TRACK_GAIN(origin, size, cell)
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
-    covered = out[:, :, 3] > 250
+    out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
+    # Partial-alpha texels are scored by the original brown metric. Opaque-only
+    # brown already passed when neutralize skipped alpha <= 250.
+    covered = out[:, :, 3] > 0
     bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
     out[:, :, :3] = bgr[:, :, ::-1]
     if grade is not None:

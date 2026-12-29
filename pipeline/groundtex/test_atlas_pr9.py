@@ -208,12 +208,51 @@ class AsphaltChroma(unittest.TestCase):
         dst = np.log(cleaned.astype(np.float32) + 1.0).mean(-1)
         self.assertLess(float(np.median(np.abs(dst - src))), 0.04)
 
+    def test_partial_alpha_edge_takes_opaque_color_then_neutralizes(self):
+        bgr = np.full((20, 20, 3), (40, 42, 44), np.uint8)
+        bgr[:, 14:] = (28, 32, 58)
+        bgr[8:11, 2:6] = 220
+        alpha = np.full((20, 20), 255, np.uint8)
+        alpha[:, 14:] = 90
+        alpha[:, 18:] = 0
+        opaque_before = bgr[:, :14].copy()
+        dilated = atlas.dilate_opaque_color(bgr, alpha)
+        np.testing.assert_array_equal(dilated[:, :14], opaque_before)
+        self.assertTrue(np.all(dilated[8:11, 2:6] == 220))
+        edge = (alpha > 0) & (alpha <= 250)
+        self.assertLess(chroma.brown_fraction(dilated, alpha=np.where(edge, 1.0, 0.0)), 0.05)
+        cleaned = chroma.neutralize_asphalt(dilated, alpha > 0)
+        self.assertLess(float(chroma.red_cast_mask(cleaned, edge)[edge].mean()), 0.02)
+        np.testing.assert_array_equal(cleaned[9, 3], bgr[9, 3])
+
+    def test_repeater_exposure_match_cuts_a_right_seam_and_keeps_paint(self):
+        bgr = np.full((32, 40, 3), 46, np.uint8)
+        bgr[:, 20:] = 62
+        bgr[14:17, :] = 220
+        labels = np.ones((32, 40), np.int32)
+        labels[:, 20:] = 2
+        obs = [dict(cam="front"), dict(cam="right_repeater")]
+        before = abs(float(np.median(bgr[4, 16])) - float(np.median(bgr[4, 24])))
+        after_im = atlas.match_repeater_exposure(bgr, labels, obs)
+        after = abs(float(np.median(after_im[4, 16])) - float(np.median(after_im[4, 24])))
+        self.assertGreater(before, 10)
+        self.assertLess(after, before - 4)
+        np.testing.assert_array_equal(after_im[15], bgr[15])
+        np.testing.assert_array_equal(after_im[:, :20], bgr[:, :20])
+
     def test_lane_lock_stays_off_unless_the_flag_is_set(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GT_LANE_LOCK", None)
             self.assertFalse(atlas.lane_lock_enabled())
         with mock.patch.dict(os.environ, {"GT_LANE_LOCK": "1"}):
             self.assertTrue(atlas.lane_lock_enabled())
+
+    def test_repeater_align_stays_off_unless_the_flag_is_set(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GT_REPEATER_ALIGN", None)
+            self.assertFalse(rear_align.repeater_align_enabled())
+        with mock.patch.dict(os.environ, {"GT_REPEATER_ALIGN": "1"}):
+            self.assertTrue(rear_align.repeater_align_enabled())
 
     def test_red_cast_ignores_lane_paint(self):
         rgb = np.full((8, 8, 3), (30, 34, 60), np.uint8)
