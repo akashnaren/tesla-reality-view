@@ -242,7 +242,7 @@ class Fit:
                     len(edges),
                     len(smooth),
                     it,
-                    14,
+                    1,
                 ],
                 dtype="i",
             ).tofile(f)

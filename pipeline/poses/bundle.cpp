@@ -231,7 +231,9 @@ int main(int argc, char **argv) {
   ceres::Solver::Options options;
   options.linear_solver_type = ceres::SPARSE_SCHUR;
   options.linear_solver_ordering = order;
-  options.num_threads = threads;
+  // One thread keeps the sparse Schur solve independent of reduction order.
+  options.num_threads = 1;
+  (void)threads;
   options.max_num_iterations = it;
   options.function_tolerance = 2e-5;
   ceres::Solver::Summary summary;

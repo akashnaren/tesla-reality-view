@@ -1,11 +1,26 @@
 """Independent RootSIFT cross-lens/time links; never gate validation by the close reprojection."""
 
 from .motion import *
-from ..common.epipolar import epipolar_inliers
+from ..common.epipolar import epipolar_inliers, locked_rng, pair_seed
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
 cv.setNumThreads(1)
+
+
+def flann_index(train, seed):
+    """Kd-tree built from a fixed seed. Search itself does not draw from the RNG."""
+    with locked_rng(seed):
+        return cv.flann_Index(train, dict(algorithm=1, trees=3))
+
+
+def flann_ratio(query, index, ratio, checks):
+    """Two-neighbour ratio test. FLANN returns squared L2, so the threshold is squared."""
+    if len(query) == 0:
+        return np.empty(0, int), np.empty(0, int)
+    nn, ds = index.knnSearch(query, 2, params={"checks": checks})
+    keep = np.flatnonzero(ds[:, 0] < ratio * ratio * ds[:, 1])
+    return keep, nn[keep, 0]
 
 
 def run():
@@ -124,26 +139,27 @@ def run():
         dest = root / f"m{j:05d}.npz"
         if dest.exists():
             return
-        idx = cv.flann_Index(F[j].astype("f"), dict(algorithm=1, trees=3))
         m = {}
-        for i in pairs[j]:
-            nn, ds = idx.knnSearch(F[i].astype("f"), 2, params={"checks": 20})
-            a = np.flatnonzero(ds[:, 0] < 0.75**2 * ds[:, 1])
-            b = nn[a, 0]
+        if len(F[j]) < 2:
+            np.savez(dest, **m)
+            return
+        idx = flann_index(F[j].astype("f"), pair_seed(j))
+        for i in sorted(pairs[j]):
+            a, b = flann_ratio(F[i].astype("f"), idx, 0.75, 20)
             if len(a) < 9:
                 continue
-            ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650)
+            ok = epipolar_inliers(P[i][a], P[j][b], 3, 0.996, 650, seed=pair_seed(i, j))
             if ok is not None:
                 m[str(i)] = np.stack((a[ok], b[ok]), -1).astype("uint16")
         np.savez(dest, **m)
 
-    list(ThreadPoolExecutor(14).map(group, pairs))
+    list(ThreadPoolExecutor(14).map(group, sorted(pairs)))
     print("wide pair matches ready", flush=True)
     # Feature-index union: reject contradictory observations from the same image.
     parent = {}
     views = {}
     edges = []
-    for j in pairs:
+    for j in sorted(pairs):
         with np.load(root / f"m{j:05d}.npz") as f:
             for key in f.files:
                 edges.append((int(key), j, f[key]))
