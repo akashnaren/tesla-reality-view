@@ -163,6 +163,20 @@ def _partner_rows(cam):
     return out
 
 
+def mask_pixels(uv, camera_width, camera_height, mask_shape):
+    """Map camera pixel centres onto a road mask that may be a different size."""
+    uv = np.asarray(uv, float).reshape(-1, 2)
+    mask_h, mask_w = int(mask_shape[0]), int(mask_shape[1])
+    scale = np.array(
+        [mask_w / float(camera_width), mask_h / float(camera_height)],
+        float,
+    )
+    px = np.rint(np.nan_to_num(uv) * scale).astype(int)
+    px[:, 0] = np.clip(px[:, 0], 0, max(mask_w - 1, 0))
+    px[:, 1] = np.clip(px[:, 1], 0, max(mask_h - 1, 0))
+    return px
+
+
 def ground_seen(ctx, cam_name, n, t, xy):
     """True where the ground point lands on road inside this camera."""
     xy = np.asarray(xy, float).reshape(-1, 2)
@@ -178,7 +192,7 @@ def ground_seen(ctx, cam_name, n, t, xy):
     road = cv.imread(f"masks/road/{cam_name}/{int(n):06d}.png", cv.IMREAD_UNCHANGED)
     if road is None:
         return np.zeros(len(xy), bool)
-    px = np.clip(np.rint(np.nan_to_num(uv)).astype(int), 0, [camera.width - 1, camera.height - 1])
+    px = mask_pixels(uv, camera.width, camera.height, road.shape)
     return ok & (road[px[:, 1], px[:, 0]] != 0)
 
 

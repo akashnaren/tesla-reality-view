@@ -3,6 +3,7 @@
 Synthetic arrays only: no footage, GPU, or drive workspace.
 """
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -474,6 +475,61 @@ class OverlapPatches(unittest.TestCase):
         self.assertEqual(report["validation_score"]["cost"], 26.42)
         self.assertEqual(report["validation_score"]["p90_cm"], 26.40)
         self.assertTrue(any(args and args[1] == "align validation" for args in printed))
+
+
+class RoadMaskScale(unittest.TestCase):
+    def test_camera_coords_scale_onto_a_smaller_road_mask(self):
+        # Mac crash: 1280x960 camera coords indexed a 724x469 mask at row 481.
+        road = np.zeros((469, 724), np.uint8)
+        road[200, 300] = 255
+        uv = np.array([[100.0, 481.0], [300.0 * 1280 / 724, 200.0 * 960 / 469]])
+        px = rear_align.mask_pixels(uv, 1280, 960, road.shape)
+        self.assertEqual(px[0, 1], int(round(481.0 * 469 / 960)))
+        self.assertLess(px[0, 1], road.shape[0])
+        self.assertEqual(int(road[px[1, 1], px[1, 0]]), 255)
+        self.assertEqual(tuple(px[1]), (300, 200))
+
+
+class AtlasExportHunks(unittest.TestCase):
+    def _hash(self, image):
+        return hashlib.sha256(np.ascontiguousarray(image).tobytes()).hexdigest()
+
+    def test_export_passes_change_a_fixture_atlas_and_lane_lock_stays_off(self):
+        self.assertFalse(atlas.lane_lock_enabled())
+        h, w = 48, 64
+        tile = np.full((h, w, 3), (40, 42, 44), np.uint8)
+        tile[:, 32:] = (28, 32, 62)
+        tile[20:24, :] = 220
+        tile[:, 56:] = (26, 30, 60)
+        alpha = np.full((h, w), 255, np.uint8)
+        alpha[:, 56:] = 80
+        labels = np.ones((h, w), np.int32)
+        labels[:, 32:] = 2
+        base = self._hash(tile)
+
+        dilated = atlas.dilate_opaque_color(tile, alpha)
+        self.assertNotEqual(self._hash(dilated), base)
+        np.testing.assert_array_equal(dilated[22], tile[22])
+
+        front_back = atlas.match_repeater_exposure(
+            tile, labels, [dict(cam="front"), dict(cam="back")]
+        )
+        self.assertEqual(self._hash(front_back), base)
+
+        repeater = tile.copy()
+        repeater[:, 32:] = 70
+        repeater_labels = labels.copy()
+        exposed = atlas.match_repeater_exposure(
+            repeater, repeater_labels, [dict(cam="back"), dict(cam="right_repeater")]
+        )
+        self.assertNotEqual(self._hash(exposed), self._hash(repeater))
+        paint = cv.cvtColor(repeater, cv.COLOR_BGR2GRAY) > chroma.PAINT_GRAY
+        np.testing.assert_array_equal(exposed[paint], repeater[paint])
+
+        cleaned = chroma.neutralize_asphalt(tile)
+        self.assertNotEqual(self._hash(cleaned), base)
+        paint = cv.cvtColor(tile, cv.COLOR_BGR2GRAY) > chroma.PAINT_GRAY
+        np.testing.assert_array_equal(cleaned[paint], tile[paint])
 
 
 class BaselineCompare(unittest.TestCase):
