@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 
+import cv2 as cv
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
@@ -23,6 +24,10 @@ from pipeline.common.rig import frame_table, load_rig
 from pipeline.heldout.evaluate import Context, View, paint
 
 ALIGN_CAMS = ("back", "left_repeater", "right_repeater")
+# Fixed seed and a unit stride. The scored set is the sorted unused frames.
+# A stride above 1 would drop frames and move the cost.
+ALIGN_SEED = 9
+ALIGN_STRIDE = 1
 SEARCH = {
     "back": dict(
         cx=(-28.0, -24.0, -20.0, -16.0, -12.0, -8.0, -6.0, -4.0, -2.0, 2.0, 4.0, 6.0, 8.0),
@@ -69,6 +74,16 @@ def _apply(cam, base_T, base_p, yaw, roll, cx):
     cam.params = params
 
 
+def select_align_rows(rows, stride=ALIGN_STRIDE):
+    """Sort scoring frames by number, then keep a fixed stride.
+
+    The same rows in any order must produce the same scored set.
+    """
+    ordered = sorted(rows, key=lambda row: (int(row["n"]), float(row["t"])))
+    step = max(int(stride), 1)
+    return ordered[::step]
+
+
 def unused_rows(state, cam, margin=0.15):
     """Frames of `cam` that the atlas did not observe and that are outside RS_HOLDOUT."""
     used = {(row["cam"], row["n"]) for row in _read(Path(state) / "observations.json")}
@@ -78,13 +93,14 @@ def unused_rows(state, cam, margin=0.15):
             for kind in ("road", "sky", "dyn")
         ]
     )
-    return [
+    rows = [
         row
         for row in frame_table(cam)
         if row["n"] in have
         and (cam, row["n"]) not in used
         and not held(row["t"], margin=margin)
     ]
+    return select_align_rows(rows)
 
 
 def _frames(state):
@@ -98,7 +114,9 @@ MAIN_BACK = dict(yaw=0.0, roll=0.0, cx=8.0)
 
 def _score(ctx, rows, cam="back"):
     cms = []
-    for row in rows:
+    cv.setNumThreads(1)
+    cv.setRNGSeed(ALIGN_SEED)
+    for row in select_align_rows(rows):
         view = View(ctx, cam, row["n"], row["t"])
         cms.extend(cm for cm, _region in paint(ctx, view))
     # Match main: a back score with fewer than 8 patches is not a score.

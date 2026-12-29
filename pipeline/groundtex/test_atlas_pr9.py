@@ -219,8 +219,16 @@ class AsphaltChroma(unittest.TestCase):
         dilated = atlas.dilate_opaque_color(bgr, alpha)
         np.testing.assert_array_equal(dilated[:, :14], opaque_before)
         self.assertTrue(np.all(dilated[8:11, 2:6] == 220))
-        edge = (alpha > 0) & (alpha <= 250)
-        self.assertLess(chroma.brown_fraction(dilated, alpha=np.where(edge, 1.0, 0.0)), 0.05)
+        edge = (alpha > 0) & (alpha < 255)
+        # Columns past the fill radius stay for the neutralize pass.
+        self.assertLess(chroma.brown_fraction(dilated[:, :18], alpha=np.where(edge[:, :18], 1.0, 0.0)), 0.05)
+        plain = np.full((20, 20, 3), (40, 42, 44), np.uint8)
+        plain_alpha = alpha.copy()
+        kept = atlas.dilate_opaque_color(plain, plain_alpha)
+        np.testing.assert_array_equal(kept, plain)
+        opaque = bgr.copy()
+        opaque_alpha = np.full(alpha.shape, 255, np.uint8)
+        np.testing.assert_array_equal(atlas.dilate_opaque_color(opaque, opaque_alpha), opaque)
         cleaned = chroma.neutralize_asphalt(dilated, alpha > 0)
         self.assertLess(float(chroma.red_cast_mask(cleaned, edge)[edge].mean()), 0.02)
         np.testing.assert_array_equal(cleaned[9, 3], bgr[9, 3])
@@ -239,6 +247,16 @@ class AsphaltChroma(unittest.TestCase):
         self.assertLess(after, before - 4)
         np.testing.assert_array_equal(after_im[15], bgr[15])
         np.testing.assert_array_equal(after_im[:, :20], bgr[:, :20])
+        back = np.full((32, 40, 3), 46, np.uint8)
+        back[:, 20:] = 62
+        back_labels = np.ones((32, 40), np.int32)
+        back_labels[:, 20:] = 2
+        back_obs = [dict(cam="back"), dict(cam="back")]
+        np.testing.assert_array_equal(
+            atlas.match_repeater_exposure(back, back_labels, back_obs), back
+        )
+        far = after_im[:, 0]
+        np.testing.assert_array_equal(far, bgr[:, 0])
 
     def test_lane_lock_stays_off_unless_the_flag_is_set(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -263,6 +281,17 @@ class AsphaltChroma(unittest.TestCase):
 
 
 class RepeaterHoldoutGate(unittest.TestCase):
+    def test_align_rows_stay_sorted_when_the_input_order_changes(self):
+        rows = [dict(n=9, t=3.0), dict(n=2, t=1.0), dict(n=5, t=2.0), dict(n=7, t=2.5)]
+        first = rear_align.select_align_rows(rows)
+        second = rear_align.select_align_rows(list(reversed(rows)))
+        self.assertEqual([row["n"] for row in first], [2, 5, 7, 9])
+        self.assertEqual(first, second)
+        self.assertEqual(rear_align.ALIGN_STRIDE, 1)
+        self.assertEqual(rear_align.ALIGN_SEED, 9)
+        strided = rear_align.select_align_rows(rows, stride=2)
+        self.assertEqual([row["n"] for row in strided], [2, 7])
+
     def test_unused_rows_skip_holdout_and_atlas_frames(self):
         rows = [
             dict(n=1, t=2.00),

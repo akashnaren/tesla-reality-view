@@ -747,6 +747,9 @@ def registration(old, rgb, valid, cam="front"):
         q = q[sel, 0]
         stats = dict(matches=len(p))
         if len(p) >= 5:
+            # RANSAC draws from OpenCV's RNG. Seed each fit so the same strip
+            # pair keeps the same affine, and rear_align scores a stable atlas.
+            cv.setRNGSeed(9)
             A, m = cv.estimateAffinePartial2D(
                 p, q, method=cv.RANSAC, ransacReprojThreshold=1.20, maxIters=300
             )
@@ -923,17 +926,18 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
 
 
 def dilate_opaque_color(bgr, alpha, radius=6):
-    """Copy opaque asphalt color into the partial-alpha edge before mixing.
+    """Copy opaque asphalt into brown partial-alpha edge texels only.
 
-    Export stores straight color. Scoring premultiplies, resizes, then divides
-    by alpha, so a brown edge texel bleeds into the sampled color. Paint is
-    left where it is, and paint is not copied onto asphalt.
+    Banding scores alpha > 0.98 after a premultiplied resize, so rewriting every
+    partial edge can move an opaque sample. Only red-cast asphalt with alpha
+    below full coverage is filled. Opaque texels and paint stay put.
     """
     out = np.array(bgr, copy=True)
     alpha = np.asarray(alpha)
-    opaque = alpha > 250
-    edge = (alpha > 0) & (alpha <= 250)
-    if not edge.any() or not opaque.any():
+    opaque = alpha >= 255
+    edge = (alpha > 0) & (alpha < 255)
+    brown = chroma.red_cast_mask(out, edge)
+    if not brown.any() or not opaque.any():
         return out
     dist, lab = cv.distanceTransformWithLabels(
         (~opaque).astype(np.uint8), cv.DIST_L2, 5, labelType=cv.DIST_LABEL_PIXEL
@@ -944,7 +948,12 @@ def dilate_opaque_color(bgr, alpha, radius=6):
     lut_y[lab[opaque]] = ys
     lut_x[lab[opaque]] = xs
     gray = cv.cvtColor(out, cv.COLOR_BGR2GRAY)
-    ey, ex = np.nonzero(edge & (dist <= radius) & (gray <= chroma.PAINT_GRAY))
+    reach = max(int(radius), 1)
+    asphalt = cv.dilate(
+        ((gray <= chroma.PAINT_GRAY) & opaque).astype(np.uint8),
+        np.ones((2 * reach + 1, 2 * reach + 1), np.uint8),
+    ) > 0
+    ey, ex = np.nonzero(brown & (dist <= radius) & asphalt)
     if len(ey) == 0:
         return out
     sy = lut_y[lab[ey, ex]]
@@ -954,65 +963,78 @@ def dilate_opaque_color(bgr, alpha, radius=6):
     return out
 
 
-def match_repeater_exposure(bgr, labels, obs, radius=16):
-    """Match repeater asphalt brightness to the neighboring owner at a cut.
+def _owner_pairs(labels):
+    """Adjacent owner ids, each pair once and in id order."""
+    pairs = set()
+    left, right = labels[:, :-1], labels[:, 1:]
+    cut = (left > 0) & (right > 0) & (left != right)
+    for a, b in zip(left[cut].tolist(), right[cut].tolist()):
+        pairs.add((a, b) if a < b else (b, a))
+    up, down = labels[:-1, :], labels[1:, :]
+    cut = (up > 0) & (down > 0) & (up != down)
+    for a, b in zip(up[cut].tolist(), down[cut].tolist()):
+        pairs.add((a, b) if a < b else (b, a))
+    return sorted(pairs)
 
-    Repeater alignment stays off. This only scales asphalt luminance beside a
-    cut that touches a repeater, including right|right. Paint is unchanged.
+
+def match_repeater_exposure(bgr, labels, obs, radius=16):
+    """Match repeater asphalt to the owner across one seam.
+
+    Each owner pair is scored on its own cut. A back|back cut is left alone.
+    The gain fades with distance to that cut, so it is not a global camera gain.
+    Paint is unchanged. Repeater alignment stays off.
     """
     labels = np.asarray(labels)
-    out = np.asarray(bgr, np.float32).copy()
+    src = np.asarray(bgr)
     if labels.size == 0 or not obs:
-        return np.asarray(bgr)
+        return src
     cams = [""] + [row.get("cam", "") for row in obs]
-    seam = np.zeros(labels.shape, bool)
-    seam[:, 1:] |= labels[:, 1:] != labels[:, :-1]
-    seam[1:, :] |= labels[1:, :] != labels[:-1, :]
-    seam &= labels > 0
-    if not seam.any():
-        return np.asarray(bgr)
-    gray = cv.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv.COLOR_BGR2GRAY)
+    repeaters = ("left_repeater", "right_repeater")
+    gray = cv.cvtColor(src, cv.COLOR_BGR2GRAY)
     paint = cv.dilate((gray > chroma.PAINT_GRAY).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     logy = np.log(gray.astype(np.float32) + 4.0)
     asphalt = (labels > 0) & ~paint & (gray >= chroma.ASPHALT_MIN) & (gray <= chroma.PAINT_GRAY)
-    owners = [int(v) for v in np.unique(labels[labels > 0])]
-    for oid in owners:
-        if oid >= len(cams):
+    scale = np.ones(labels.shape, np.float32)
+    claimed = np.zeros(labels.shape, bool)
+    for a, b in _owner_pairs(labels):
+        if a >= len(cams) or b >= len(cams):
             continue
-        mine = labels == oid
-        # Distance grows inward from this owner's boundary.
-        inward = cv.distanceTransform(mine.astype(np.uint8), cv.DIST_L2, 5)
-        near = mine & asphalt & (inward > 0) & (inward <= radius)
-        if int(near.sum()) < 12:
+        cam_a, cam_b = cams[a], cams[b]
+        if cam_a not in repeaters and cam_b not in repeaters:
             continue
-        # Neighbor asphalt on the other side of this owner's cut.
-        outward = cv.distanceTransform((~mine).astype(np.uint8), cv.DIST_L2, 5)
-        other = asphalt & ~mine & (outward <= radius)
-        if int(other.sum()) < 12:
-            continue
-        other_ids = [int(v) for v in np.unique(labels[other])]
-        repeater_cut = cams[oid] in ("left_repeater", "right_repeater") or any(
-            oid_b < len(cams) and cams[oid_b] in ("left_repeater", "right_repeater") for oid_b in other_ids
+        seam = np.zeros(labels.shape, bool)
+        seam[:, 1:] |= ((labels[:, :-1] == a) & (labels[:, 1:] == b)) | (
+            (labels[:, :-1] == b) & (labels[:, 1:] == a)
         )
-        if not repeater_cut:
-            continue
-        delta = float(np.median(logy[other]) - np.median(logy[near]))
-        both_repeaters = cams[oid] in ("left_repeater", "right_repeater") and all(
-            oid_b < len(cams) and cams[oid_b] in ("left_repeater", "right_repeater") for oid_b in other_ids
+        seam[1:, :] |= ((labels[:-1, :] == a) & (labels[1:, :] == b)) | (
+            (labels[:-1, :] == b) & (labels[1:, :] == a)
         )
-        if cams[oid] not in ("left_repeater", "right_repeater") and not both_repeaters:
-            # The non-repeater side stays put. The repeater owner is corrected
-            # when its own id is visited.
+        if not seam.any():
             continue
-        if both_repeaters:
-            delta *= 0.5
-        gain = float(np.clip(np.exp(delta), 0.88, 1.12))
-        if abs(gain - 1.0) < 0.005:
+        dist = cv.distanceTransform((~seam).astype(np.uint8), cv.DIST_L2, 5)
+        near_a = asphalt & (labels == a) & (dist <= radius)
+        near_b = asphalt & (labels == b) & (dist <= radius)
+        if int(near_a.sum()) < 12 or int(near_b.sum()) < 12:
             continue
-        weight = np.clip(1.0 - inward / float(radius), 0, 1)
-        apply = mine & ~paint & (labels > 0)
-        scale = 1.0 + (gain - 1.0) * weight
-        out[apply] *= scale[apply, None]
+        both = cam_a in repeaters and cam_b in repeaters
+        sides = []
+        if both:
+            delta = 0.5 * float(np.median(logy[near_b]) - np.median(logy[near_a]))
+            sides.append((a, delta))
+            sides.append((b, -delta))
+        elif cam_a in repeaters:
+            sides.append((a, float(np.median(logy[near_b]) - np.median(logy[near_a]))))
+        else:
+            sides.append((b, float(np.median(logy[near_a]) - np.median(logy[near_b]))))
+        weight = np.clip(1.0 - dist / float(radius), 0, 1)
+        for oid, delta in sides:
+            gain = float(np.clip(np.exp(delta), 0.88, 1.12))
+            if abs(gain - 1.0) < 0.005:
+                continue
+            take = (labels == oid) & ~paint & ~claimed & (dist <= radius)
+            scale[take] = 1.0 + (gain - 1.0) * weight[take]
+            claimed |= take
+    out = src.astype(np.float32) * scale[..., None]
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
