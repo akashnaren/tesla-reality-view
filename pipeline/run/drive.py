@@ -34,6 +34,9 @@ from transactions import (
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.getenv("RS_INSTALL", HERE.parents[1])).resolve()
+if str(HOME) not in sys.path:
+    sys.path.insert(0, str(HOME))
+from pipeline.common.render_target import require_render_host
 PREVIEW = [
     "inventory",
     "ingest",
@@ -188,6 +191,15 @@ def outputs(root, k):
 # Bump for changed producer environment/arguments; the actual controller digest
 # is recorded independently as runner_version on every invocation.
 DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6c82"
+
+
+def atlas_skip_inputs(env):
+    """Atlas cache inputs for the three export skips. Only the value 1 skips a pass."""
+    return {
+        "skip_dilate_opaque": "1" if env.get("TRV_SKIP_DILATE_OPAQUE") == "1" else "0",
+        "skip_repeater_exposure": "1" if env.get("TRV_SKIP_REPEATER_EXPOSURE") == "1" else "0",
+        "skip_neutralize_asphalt": "1" if env.get("TRV_SKIP_NEUTRALIZE_ASPHALT") == "1" else "0",
+    }
 
 
 def sources(stage, legacy=None):
@@ -440,6 +452,10 @@ LEGACY_RAW_RUNNER = "01e4dbf63c927b1dc6e2d51356ee542f4b8e2c9d954ebb0b017b3cc565f
 def run(a):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", a.name):
         raise ValueError("invalid drive name")
+    if a.action == "run":
+        require_render_host(cli_override=getattr(a, "allow_non_mac_render", False))
+        if getattr(a, "allow_non_mac_render", False):
+            os.environ["RS_ALLOW_NON_MAC_RENDER"] = "1"
     base = HOME / "work/drives" / a.name
     p = base / "manifest.json"
     if a.action == "status":
@@ -557,6 +573,7 @@ def run(a):
             if k == "atlas":
                 flag = env.get("GT_FLATFIELD")
                 inputs["flatfield"] = flag if flag in ("0", "1") else "auto"
+                inputs.update(atlas_skip_inputs(env))
             if k == "calibration":
                 mask_path = HOME / "calib/masks"
                 inputs["installed_masks"] = (
@@ -848,11 +865,22 @@ if __name__ == "__main__":
         metavar="COVERAGE",
         help="full-tier generated coverage: all (default), none, or t0 t1",
     )
+    r.add_argument(
+        "--allow-non-mac-render",
+        action="store_true",
+        help="unit tests only: allow a render off the Mac mini",
+    )
     s = sub.add_parser("status")
     s.add_argument("--name", required=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         args = ap.parse_args()
+        if args.action == "run":
+            require_render_host(
+                cli_override=getattr(args, "allow_non_mac_render", False)
+            )
+            if getattr(args, "allow_non_mac_render", False):
+                os.environ["RS_ALLOW_NON_MAC_RENDER"] = "1"
         with viewer_host(args):
             run(args)
     except (OSError, RuntimeError, ValueError, KeyError) as ex:

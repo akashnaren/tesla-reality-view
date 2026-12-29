@@ -1,5 +1,9 @@
 # Tesla Reality View
 
+**Render on your Mac.** The Mac mini is the default and only render target. `pipeline/run/drive.py` refuses to run off macOS and Apple Silicon unless `--allow-non-mac-render` is passed for unit tests on synthetic fixtures. Cloud machines and CI build and unit-test; they do not render real footage.
+
+The finished render is uploaded to Google Drive. Render working files will live under `~/Library/Caches/tesla-reality-view/runs/<run_id>/` once PRs #10–#12 land. This change does not move that work root and does not delete anything. The current runner still writes under `work/drives/`. Source TeslaCam clips are never deleted. Do not commit render artifacts.
+
 4-camera 3D Gaussian Splatting from Tesla Dashcam footage, running end to end on Apple Silicon.
 
 This repository rebuilds an orbitable 3D scene from a six-camera HW4 Tesla Model Y drive. This fork adapts that pipeline to **four** `1280×960` cameras (front, back, left repeater, right repeater; no B-pillar cameras) and runs it on an Apple Silicon Mac with PyTorch MPS and `metalsplat`. It is an ongoing project: the Millbrae night drive below is the first full reconstruction, and later iterations are listed under [Roadmap](#roadmap).
@@ -102,6 +106,8 @@ Planned next iterations for this project:
 
 ## Setup and run
 
+Render on your Mac. Use the Mac mini. Do not render real footage on a cloud VM or a Linux bot box.
+
 Apple Silicon Mac:
 
 - Xcode command-line tools
@@ -129,7 +135,15 @@ Open `http://127.0.0.1:8090/?scene=my-drive`.
 
 Model weights are downloaded at run time and are not in this repository. Several of those models are non-commercial. See [THIRD_PARTY.md](THIRD_PARTY.md).
 
-An NVIDIA Linux path from upstream is described in [README-upstream.md](README-upstream.md) and [pipeline/cuda](pipeline/cuda/README.md). The Millbrae result above was produced on Apple Silicon.
+Unit tests, with no footage:
+
+```sh
+.venv/bin/python -m pipeline.run.unit_tests
+```
+
+`--allow-non-mac-render` is only for those tests. Do not use it to score or photograph a real drive.
+
+An NVIDIA Linux path from upstream is described in [README-upstream.md](README-upstream.md) and [pipeline/cuda](pipeline/cuda/README.md). That path is not the render target for this fork. The Millbrae result above was produced on Apple Silicon.
 
 ## Repository layout
 

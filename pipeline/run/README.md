@@ -1,5 +1,7 @@
 # dashsplat drive runner
 
+**Render on your Mac.** The Mac mini is the only render target (`pipeline/run/render-target.json`). `drive.py run` and `stages.py` exit on any other host unless the unit-test override is set. This runner still writes working files under `work/drives/`. PRs #10–#12 move that work to `~/Library/Caches/tesla-reality-view/runs/<run_id>/` and own disposal. This change deletes nothing. Source clips are never deleted. Do not commit render artifacts.
+
 ## On your machine
 
 The rest of this README is the record of the runner as built and measured on the author's machines: "the Studio" is

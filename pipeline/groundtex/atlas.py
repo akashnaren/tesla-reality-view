@@ -12,11 +12,14 @@ from scipy.spatial import cKDTree
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import maximum_flow, breadth_first_order
 from pipeline.common.epipolar import pair_seed
+from pipeline.common.render_target import require_render_host
 from pipeline.common.rig import Trajectory, load_rig, frame_table
 from pipeline.photo.model import Photometry, basis
 from pipeline.road.geometry import ground_to_pixels
 from pipeline.road.scene import reader
+from pipeline.groundtex import chroma
 from pipeline.groundtex import flatfield
+from pipeline.groundtex import lane_consensus
 from pipeline.groundtex.night import flatfield_enabled
 
 C = 0.04
@@ -530,7 +533,8 @@ def flat_samples(r):
     if not valid.any():
         return None
     im = cv.GaussianBlur(image(c, n, True), (0, 0), 1.5)
-    rgb = photo(r, uv, True, im).astype("f")[valid][:, ::-1]
+    bgr = photo(r, uv, True, im).astype("f")[valid]
+    rgb = bgr[:, ::-1]
     keep = (rgb.max(1) < 250) & (rgb.max(1) > 3)
     cell = (ix[valid].astype("i8") << 32) + iy[valid]
     return cell[keep], (uv[valid] / [cam.width, cam.height])[keep], np.log(rgb[keep] + 4)
@@ -608,6 +612,104 @@ def gradient_image(gray):
 
 
 PREV = {}
+LANE_LOCK_CM = 1.0
+
+
+def lane_lock_enabled():
+    """Lane lock stays off unless GT_LANE_LOCK=1. Main has no lock."""
+    return os.getenv("GT_LANE_LOCK") == "1"
+
+
+# Each skip stays off unless the matching variable is 1. Unset keeps the
+# export bytes that 760fa704 wrote.
+SKIP_DILATE = "TRV_SKIP_DILATE_OPAQUE"
+SKIP_EXPOSURE = "TRV_SKIP_REPEATER_EXPOSURE"
+SKIP_NEUTRALIZE = "TRV_SKIP_NEUTRALIZE_ASPHALT"
+
+
+def skip_export_pass(name):
+    return os.getenv(name) == "1"
+
+
+def finish_export_colour(bgr, alpha, labels, obs):
+    """Apply the three export passes unless that pass is skipped.
+
+    Neutralize runs before repeater exposure so the red-cast mask sees the
+    colours exposure has not yet scaled.
+    """
+    out = bgr
+    if not skip_export_pass(SKIP_DILATE):
+        out = dilate_opaque_color(out, alpha)
+    if not skip_export_pass(SKIP_NEUTRALIZE):
+        covered = np.asarray(alpha) > 0
+        out = chroma.neutralize_asphalt(out, covered)
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out = match_repeater_exposure(out, labels, obs)
+    return out
+
+
+def lane_lock_summary(obs):
+    """Applied count and each rejection reason, for the Mac run log."""
+    reasons = {}
+    applied = 0
+    recorded = 0
+    for row in obs:
+        lock = (row.get("registration") or {}).get("lane_lock")
+        if not lock:
+            continue
+        recorded += 1
+        if lock.get("applied"):
+            applied += 1
+            reasons["applied"] = reasons.get("applied", 0) + 1
+        else:
+            reason = lock.get("reason") or "rejected"
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return dict(strips=len(obs), recorded=recorded, applied=applied, reasons=reasons)
+
+
+def _lane_lock(old, rgb, valid, A, stats, row, box):
+    """Nudge a strip onto the canvas lane ridges when the residual is still large."""
+    if valid is None or int(np.asarray(valid).sum()) < 80:
+        stats = dict(stats)
+        stats["lane_lock"] = dict(applied=False, reason="overlap too small")
+        return A, stats
+    h, w = valid.shape
+    warped = cv.warpAffine(rgb, A, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP)
+    before = lane_consensus.residual_cm(old, warped, valid)
+    if before is None or before < LANE_LOCK_CM:
+        stats = dict(stats)
+        stats["lane_lock"] = dict(
+            applied=False,
+            reason="residual below gate" if before is not None else "no residual",
+            before_cm=None if before is None else round(before, 3),
+        )
+        return A, stats
+    tr = inputs()[0]
+    heading = tr.T_world_ego(row["t"])[:2, 0]
+    along, left = lane_consensus.road_axes_from_heading(heading)
+    origin = np.array(box[:2], float) * C
+    dx, dy, lock = lane_consensus.overlap_shift(
+        old, warped, valid, origin, C, along, left
+    )
+    if not lock.get("applied"):
+        stats = dict(stats)
+        stats["lane_lock"] = lock
+        return A, stats
+    # overlap_shift returns the canvas shift of the new strip. Registration A is
+    # an inverse map, so the translation added to A has the opposite sign.
+    candidate = lane_consensus.compose_translation(A, -dx, -dy)
+    trial = cv.warpAffine(
+        rgb, candidate, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP
+    )
+    after = lane_consensus.residual_cm(old, trial, valid)
+    stats = dict(stats)
+    stats["lane_lock"] = dict(lock, before_cm=round(before, 3), after_cm=None if after is None else round(after, 3))
+    if after is None or after > before - 0.25:
+        stats["lane_lock"]["applied"] = False
+        stats["lane_lock"]["reason"] = "residual did not improve"
+        return A, stats
+    return candidate, stats
+
 
 
 def place_overlap(box_a, rgb_a, q_a, box_b, rgb_b, q_b):
@@ -850,6 +952,132 @@ def accept_fallback(A, stats, box_wh, front_rgb=None, warped_rgb=None, front_mas
     return True
 
 
+def dilate_opaque_color(bgr, alpha, radius=6):
+    """Copy opaque asphalt into brown partial-alpha edge texels only.
+
+    Banding scores alpha > 0.98 after a premultiplied resize, so rewriting every
+    partial edge can move an opaque sample. Only red-cast asphalt with alpha
+    below full coverage is filled. Opaque texels and paint stay put.
+    """
+    out = np.array(bgr, copy=True)
+    alpha = np.asarray(alpha)
+    opaque = alpha >= 255
+    edge = (alpha > 0) & (alpha < 255)
+    brown = chroma.red_cast_mask(out, edge)
+    if not brown.any() or not opaque.any():
+        return out
+    dist, lab = cv.distanceTransformWithLabels(
+        (~opaque).astype(np.uint8), cv.DIST_L2, 5, labelType=cv.DIST_LABEL_PIXEL
+    )
+    ys, xs = np.nonzero(opaque)
+    lut_y = np.zeros(int(lab.max()) + 1, np.int32)
+    lut_x = np.zeros(int(lab.max()) + 1, np.int32)
+    lut_y[lab[opaque]] = ys
+    lut_x[lab[opaque]] = xs
+    gray = cv.cvtColor(out, cv.COLOR_BGR2GRAY)
+    reach = max(int(radius), 1)
+    asphalt = cv.dilate(
+        ((gray <= chroma.PAINT_GRAY) & opaque).astype(np.uint8),
+        np.ones((2 * reach + 1, 2 * reach + 1), np.uint8),
+    ) > 0
+    ey, ex = np.nonzero(brown & (dist <= radius) & asphalt)
+    if len(ey) == 0:
+        return out
+    sy = lut_y[lab[ey, ex]]
+    sx = lut_x[lab[ey, ex]]
+    src_ok = gray[sy, sx] <= chroma.PAINT_GRAY
+    out[ey[src_ok], ex[src_ok]] = out[sy[src_ok], sx[src_ok]]
+    return out
+
+
+def _owner_pairs(labels):
+    """Adjacent owner ids, each pair once and in id order."""
+    pairs = set()
+    left, right = labels[:, :-1], labels[:, 1:]
+    cut = (left > 0) & (right > 0) & (left != right)
+    for a, b in zip(left[cut].tolist(), right[cut].tolist()):
+        pairs.add((a, b) if a < b else (b, a))
+    up, down = labels[:-1, :], labels[1:, :]
+    cut = (up > 0) & (down > 0) & (up != down)
+    for a, b in zip(up[cut].tolist(), down[cut].tolist()):
+        pairs.add((a, b) if a < b else (b, a))
+    return sorted(pairs)
+
+
+# Low-frequency gain. Sigma is in export pixels. The field stays inside the
+# repeater feather band and does not blend or shift pixels.
+EXPOSURE_SIGMA = 8.0
+
+
+def match_repeater_exposure(bgr, labels, obs, radius=16, sigma=EXPOSURE_SIGMA):
+    """Match repeater exposure with a smooth gain on repeater-owned pixels.
+
+    Each owner pair is scored on its own cut. A back|back cut is left alone.
+    The gain is a blurred field inside the feather band, not a per-pixel fade
+    and not a global camera gain. The pass multiplies channels. It does not
+    blend another photograph or move pixels. Paint is unchanged. Repeater
+    alignment stays off.
+    """
+    labels = np.asarray(labels)
+    src = np.asarray(bgr)
+    if labels.size == 0 or not obs:
+        return src
+    cams = [""] + [row.get("cam", "") for row in obs]
+    repeaters = ("left_repeater", "right_repeater")
+    gray = cv.cvtColor(src, cv.COLOR_BGR2GRAY)
+    paint = cv.dilate((gray > chroma.PAINT_GRAY).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    logy = np.log(gray.astype(np.float32) + 4.0)
+    asphalt = (labels > 0) & ~paint & (gray >= chroma.ASPHALT_MIN) & (gray <= chroma.PAINT_GRAY)
+    scale = np.ones(labels.shape, np.float32)
+    claimed = np.zeros(labels.shape, bool)
+    for a, b in _owner_pairs(labels):
+        if a >= len(cams) or b >= len(cams):
+            continue
+        cam_a, cam_b = cams[a], cams[b]
+        if cam_a not in repeaters and cam_b not in repeaters:
+            continue
+        seam = np.zeros(labels.shape, bool)
+        seam[:, 1:] |= ((labels[:, :-1] == a) & (labels[:, 1:] == b)) | (
+            (labels[:, :-1] == b) & (labels[:, 1:] == a)
+        )
+        seam[1:, :] |= ((labels[:-1, :] == a) & (labels[1:, :] == b)) | (
+            (labels[:-1, :] == b) & (labels[1:, :] == a)
+        )
+        if not seam.any():
+            continue
+        dist = cv.distanceTransform((~seam).astype(np.uint8), cv.DIST_L2, 5)
+        near_a = asphalt & (labels == a) & (dist <= radius)
+        near_b = asphalt & (labels == b) & (dist <= radius)
+        if int(near_a.sum()) < 12 or int(near_b.sum()) < 12:
+            continue
+        both = cam_a in repeaters and cam_b in repeaters
+        sides = []
+        if both:
+            delta = 0.5 * float(np.median(logy[near_b]) - np.median(logy[near_a]))
+            sides.append((a, delta))
+            sides.append((b, -delta))
+        elif cam_a in repeaters:
+            sides.append((a, float(np.median(logy[near_b]) - np.median(logy[near_a]))))
+        else:
+            sides.append((b, float(np.median(logy[near_a]) - np.median(logy[near_b]))))
+        for oid, delta in sides:
+            gain = float(np.clip(np.exp(delta), 0.88, 1.12))
+            if abs(gain - 1.0) < 0.005:
+                continue
+            band = (labels == oid) & ~claimed & (dist <= radius)
+            weight = band.astype(np.float32)
+            # Normalize the blur so pixels outside the band do not pull the
+            # seam edge back toward a gain of 1.
+            num = cv.GaussianBlur(weight, (0, 0), float(sigma))
+            den = cv.GaussianBlur(weight, (0, 0), float(sigma))
+            field = np.divide(num, np.maximum(den, 1e-6))
+            take = band & ~paint
+            scale[take] = 1.0 + (gain - 1.0) * field[take]
+            claimed |= band
+    out = src.astype(np.float32) * scale[..., None]
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
 def feather_strip(rgb, labels, other, radius=6):
     """Multi-band blend across ownership cuts. Paint stays with its owner."""
     seam = np.zeros(labels.shape, bool)
@@ -988,6 +1216,8 @@ def integrate(canvas, obs, r, chunk):
             else:
                 stats = dict(stats)
                 stats["fallback_rejected"] = True
+    if lane_lock_enabled():
+        A, stats = _lane_lock(old_reg, rgb_reg, ov, A, stats, r, box)
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -1130,11 +1360,23 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
             take = band & (nearest == oid)
             other[take] = owner_rgb[oid][take]
         out[:, :, :3] = feather_strip(out[:, :, :3], labels, other, radius=10)
+    # Dilate stays before the gains. Neutralize runs before repeater exposure
+    # so a later gain cannot change which pixels the red-cast mask selects.
+    if not skip_export_pass(SKIP_DILATE):
+        out[:, :, :3] = dilate_opaque_color(out[:, :, :3], out[:, :, 3])
     if TRACK_GAIN is not None:
         gain = TRACK_GAIN(origin, size, cell)
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
+    # Partial-alpha texels are scored by the original brown metric. Opaque-only
+    # brown already passed when neutralize skipped alpha <= 250.
+    if not skip_export_pass(SKIP_NEUTRALIZE):
+        covered = out[:, :, 3] > 0
+        bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
+        out[:, :, :3] = bgr[:, :, ::-1]
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
     if grade is not None:
         grade(out, k, origin, cell)
     import io
@@ -1217,7 +1459,9 @@ def run(t0, t1, workers):
     for i, j in canvas.dirty:
         np.save(W / "state" / f"{i}_{j}.npy", canvas.tiles[i, j])
     dump(W / "observations.json", obs)
-    phases.append([t0, t1])
+    dump(W / "lane-lock-summary.json", lane_lock_summary(obs))
+    if [t0, t1] not in phases:
+        phases.append([t0, t1])
     tiles = sorted(manifest.values(), key=lambda e: e["id"])
     dump(
         OUT / "ground.json",
@@ -1245,6 +1489,7 @@ def run(t0, t1, workers):
 
 
 if __name__ == "__main__":
+    require_render_host()
     p = argparse.ArgumentParser()
     p.add_argument("start", type=float)
     p.add_argument("end", type=float)

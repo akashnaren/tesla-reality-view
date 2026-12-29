@@ -53,6 +53,29 @@ class StageHashCache(unittest.TestCase):
         self.assertEqual(seen["work/run/stage-hashes/atlas.json"], "atlas")
         self.assertNotIn("work/run/stage-hashes.json", seen)
 
+    def test_export_skips_change_the_atlas_cache_key(self):
+        drive = _drive()
+        base = drive.atlas_skip_inputs({})
+        self.assertEqual(
+            base,
+            dict(
+                skip_dilate_opaque="0",
+                skip_repeater_exposure="0",
+                skip_neutralize_asphalt="0",
+            ),
+        )
+        for env_name, key in (
+            ("TRV_SKIP_DILATE_OPAQUE", "skip_dilate_opaque"),
+            ("TRV_SKIP_REPEATER_EXPOSURE", "skip_repeater_exposure"),
+            ("TRV_SKIP_NEUTRALIZE_ASPHALT", "skip_neutralize_asphalt"),
+        ):
+            changed = drive.atlas_skip_inputs({env_name: "1"})
+            self.assertEqual(changed[key], "1")
+            self.assertNotEqual(
+                drive.digest(["atlas", {"flatfield": "auto", **base}]),
+                drive.digest(["atlas", {"flatfield": "auto", **changed}]),
+            )
+
     def test_fixture_rerun_keeps_every_stage_cached(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "install"
@@ -63,6 +86,9 @@ class StageHashCache(unittest.TestCase):
                 RS_INSTALL=str(home),
                 PYTHONPATH=str(REPO),
                 RS_VIEWER_URL="http://127.0.0.1:9",
+                # The fixture is synthetic. The Mac render gate stays in force
+                # for real footage; this override is the test-only path.
+                RS_ALLOW_NON_MAC_RENDER="1",
             )
             self._seed(home, footage, env)
             first = self._resume(home, footage, env)
@@ -141,6 +167,7 @@ class StageHashCache(unittest.TestCase):
                 )
             if stage == "atlas":
                 inputs["flatfield"] = "auto"
+                inputs.update(drive.atlas_skip_inputs(env))
             if stage == "calibration":
                 masks = home / "calib/masks"
                 inputs["installed_masks"] = (

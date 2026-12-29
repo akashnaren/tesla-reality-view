@@ -19,6 +19,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from pipeline.common.cams import CAMS
+from pipeline.common.render_target import require_render_host
 from pipeline.common.holdout import held, parse
 from pipeline.common.rig import T_world_cam, Trajectory, frame_table, load_rig
 from pipeline.photo.model import Photometry
@@ -256,8 +257,12 @@ def displacement(photo, drawn, valid, metres):
     return float(abs(axis @ [dx - reach, dy - reach]) * metres), float(score.max())
 
 
-def paint(ctx, view, metres=0.04, side=64):
-    """Marking displacement on 2.56 m road patches of one photograph."""
+def paint(ctx, view, metres=0.04, side=64, keyed=False, cells=None):
+    """Marking displacement on 2.56 m road patches of one photograph.
+
+    `cells` scores those ground patches. The default still takes every road
+    patch this photograph sees.
+    """
     C = ctx.rig[view.cam]
     road = (view.region["road_path"] | view.region["road_beside"]) & (view.reach < 18)
     span = metres * side
@@ -266,7 +271,9 @@ def paint(ctx, view, metres=0.04, side=64):
     out = []
     full = cv.imread(f"data/drive/frames/{view.cam}/{view.n:06d}.jpg")
     full = ctx.photometry.apply(view.cam, view.n, full[:, :, ::-1])[:, :, ::-1]
-    for i, j in np.unique(np.floor(view.xy[road] / span).astype(int), axis=0):
+    if cells is None:
+        cells = np.unique(np.floor(view.xy[road] / span).astype(int), axis=0)
+    for i, j in cells:
         x, y = np.meshgrid(np.arange(side), np.arange(side))
         xy = np.array([i, j]) * span + (np.stack([x, y], -1) + 0.5) * metres
         X = np.concatenate([xy, ctx.atlas.height(xy)[..., None]], -1)
@@ -282,7 +289,11 @@ def paint(ctx, view, metres=0.04, side=64):
         found = displacement(grey(shot), grey(rgb), ok, metres)
         if found:
             lateral = ctx.path.query(xy.mean((0, 1)))[0]
-            out.append((found[0] * 100, "road_path" if lateral <= PATH_HALF else "road_beside"))
+            region = "road_path" if lateral <= PATH_HALF else "road_beside"
+            if keyed:
+                out.append((found[0] * 100, region, (int(view.n), int(i), int(j))))
+            else:
+                out.append((found[0] * 100, region))
     return out
 
 
@@ -508,9 +519,43 @@ def run(args):
     (args.out / "frames.json").write_text(json.dumps(rows, allow_nan=False))
     print(json.dumps({k: doc[k] for k in ("overall", "paint", "seams", "height")}, indent=1))
     print("banding", {k: v for k, v in doc["banding"].items() if k != "by_second"})
+    if getattr(args, "baseline", None):
+        base = json.loads(Path(args.baseline).read_text())
+        delta = baseline_delta(doc, base)
+        (args.out / "baseline-delta.json").write_text(json.dumps(delta, indent=1))
+        print("baseline", json.dumps(delta, indent=1))
+
+
+def _num(doc, *keys):
+    cur = doc
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur if isinstance(cur, (int, float)) else None
+
+
+def baseline_delta(doc, base):
+    """Same-machine deltas: this summary minus a baseline summary.json."""
+    pairs = {
+        "band_rms_pct": ("banding", "band_rms_pct"),
+        "band_rms_t0_pct": ("banding", "by_second", "0", "band_rms_pct"),
+        "seam_step_pct": ("seams", "step_pct"),
+        "seam_p90_pct": ("seams", "p90_pct"),
+        "paint_median_cm": ("paint", "all", "median_cm"),
+        "paint_p90_cm": ("paint", "all", "p90_cm"),
+        "paint_left_median_cm": ("paint", "left_repeater", "median_cm"),
+        "road_path_psnr": ("overall", "road_path", "psnr"),
+    }
+    out = {}
+    for name, path in pairs.items():
+        now, before = _num(doc, *path), _num(base, *path)
+        out[name] = dict(now=now, baseline=before, delta=None if now is None or before is None else round(now - before, 3))
+    return out
 
 
 if __name__ == "__main__":
+    require_render_host()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--atlas", type=Path, default=Path("work/run/atlas"), help="folder with ground.json")
     p.add_argument("--state", type=Path, default=Path("work/run/atlas-state"), help="GT_WORK of that atlas")
@@ -519,4 +564,5 @@ if __name__ == "__main__":
                    help="built from pipeline/livemap/raster.cpp")
     p.add_argument("--panels", action="store_true", help="write photo | drawn | difference images (private)")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--baseline", type=Path, help="summary.json from the same machine, usually a main build")
     run(p.parse_args())
