@@ -151,6 +151,24 @@ class LaneConsensus(unittest.TestCase):
         else:
             self.assertTrue(stats["lane_lock"].get("reason"))
 
+    def test_night_ridge_below_the_daytime_cut_still_locks(self):
+        old = np.full((64, 80, 3), 42, np.uint8)
+        new = np.full((64, 80, 3), 42, np.uint8)
+        old[:, 18:21] = 104
+        old[:, 52:55] = 104
+        new[:, 20:23] = 104
+        new[:, 54:57] = 104
+        valid = np.ones(old.shape[:2], bool)
+        self.assertGreater(int(lane_consensus.paint_mask(old, valid).sum()), 18)
+        before = lane_consensus.residual_cm(old, new, valid)
+        self.assertIsNotNone(before)
+        dx, dy, stats = lane_consensus.overlap_shift(
+            old, new, valid, origin=(0.0, 0.0), cell=0.04
+        )
+        self.assertTrue(stats["applied"])
+        self.assertLess(abs(dy), 0.6)
+        self.assertGreater(abs(dx), 0.5)
+
     def test_compose_translation_adds_to_the_lock(self):
         A = np.array([[1, 0, 0.5], [0, 1, -0.2]], np.float32)
         out = lane_consensus.compose_translation(A, -1.5, 0.25)
@@ -186,6 +204,9 @@ class AsphaltChroma(unittest.TestCase):
         before = cv.cvtColor(gated, cv.COLOR_BGR2GRAY).astype(np.int16)
         after = cv.cvtColor(cleaned, cv.COLOR_BGR2GRAY).astype(np.int16)
         self.assertLess(float(np.median(np.abs(after - before))), 4.0)
+        src = np.log(gated.astype(np.float32) + 1.0).mean(-1)
+        dst = np.log(cleaned.astype(np.float32) + 1.0).mean(-1)
+        self.assertLess(float(np.median(np.abs(dst - src))), 0.04)
 
     def test_red_cast_ignores_lane_paint(self):
         rgb = np.full((8, 8, 3), (30, 34, 60), np.uint8)
@@ -238,6 +259,13 @@ class RepeaterHoldoutGate(unittest.TestCase):
         best = dict(yaw=0.5, roll=0.0, cx=-8.0)
         self.assertFalse(rear_align._improved(best, baseline, weak, spec))
         self.assertTrue(rear_align._improved(best, baseline, strong, spec))
+        loose = dict(median_cm=19.2, p90_cm=33.4, patches=12, cost=40.0)
+        self.assertFalse(
+            rear_align._improved(best, baseline, loose, dict(spec, cam="left_repeater"))
+        )
+        self.assertTrue(
+            rear_align._improved(best, baseline, strong, dict(spec, cam="left_repeater"))
+        )
 
     def test_cost_win_applies_when_median_and_p90_hold(self):
         spec = rear_align.SEARCH["back"]
@@ -254,6 +282,24 @@ class RepeaterHoldoutGate(unittest.TestCase):
             self.assertTrue(any(abs(v) <= 0.25 for v in spec["yaw"]))
             self.assertIn(0.0, [0.0])
             self.assertNotIn(0.0, spec["cx"])
+        back = rear_align.SEARCH["back"]
+        for value in (-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, 1.0, 1.5):
+            self.assertIn(value, back["yaw"])
+        for value in (-1.0, 1.0, 2.0):
+            self.assertIn(value, back["roll"])
+        self.assertIn(8.0, back["cx"])
+        self.assertEqual(rear_align.MAIN_BACK["cx"], 8.0)
+
+    def test_lower_cost_trial_wins_even_if_greedy_order_kept_another(self):
+        trials = [
+            dict(yaw=0.0, roll=0.0, cx=6.0, score=dict(cost=18.86, patches=39, median_cm=5.57, p90_cm=18.98)),
+            dict(yaw=0.0, roll=0.0, cx=8.0, score=dict(cost=16.23, patches=39, median_cm=5.4, p90_cm=15.4)),
+        ]
+        best, score = rear_align._prefer_lower_cost(
+            trials, dict(yaw=0.0, roll=0.0, cx=6.0), trials[0]["score"]
+        )
+        self.assertEqual(best["cx"], 8.0)
+        self.assertEqual(score["cost"], 16.23)
 
 
 class BaselineCompare(unittest.TestCase):

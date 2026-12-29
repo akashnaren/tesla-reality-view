@@ -80,11 +80,12 @@ def neutralize_asphalt(bgr, valid=None):
     b, g, r, _gray = _channels(out)
     target = np.maximum(g, b)
     pulled = np.minimum(r, target + RED_KEEP)
-    drop = np.maximum(r - pulled, 0)
-    # Keep luma so a red correction does not print a dark band on the road.
+    # Banding scores the mean of the log channels. Scale green and blue so that
+    # mean stays put when red is pulled down. A luma lift left a band step.
+    scale = np.sqrt(np.maximum(r, 1).astype(np.float32) / np.maximum(pulled, 1).astype(np.float32))
     out[:, :, 2] = np.where(mask, pulled, r).astype(out.dtype)
-    out[:, :, 1] = np.where(mask, np.clip(g + drop // 2, 0, 255), g).astype(out.dtype)
-    out[:, :, 0] = np.where(mask, np.clip(b + drop // 2, 0, 255), b).astype(out.dtype)
+    out[:, :, 1] = np.where(mask, np.clip(np.rint(g * scale), 0, 255), g).astype(out.dtype)
+    out[:, :, 0] = np.where(mask, np.clip(np.rint(b * scale), 0, 255), b).astype(out.dtype)
     return out
 
 

@@ -611,7 +611,7 @@ def gradient_image(gray):
 
 
 PREV = {}
-LANE_LOCK_CM = 1.5
+LANE_LOCK_CM = 1.0
 
 
 def lane_lock_summary(obs):

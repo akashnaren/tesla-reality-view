@@ -16,15 +16,21 @@ RIDGE_AGREE_M = 0.05
 MATCH_M = 0.70
 MIN_LATERAL_M = 0.012
 MAX_ALONG_M = 0.06
-MIN_RIDGE_PX = 18
+MIN_RIDGE_PX = 10
 PAINT_GRAY = 118
+NIGHT_PAINT_GRAY = 92
+NIGHT_PAINT_GRAD = 4
 
 
 def paint_mask(rgb, valid=None):
-    """Bright lane paint, excluding smooth glare cores."""
+    """Lane paint. Night ridges often sit below the daytime gray cut."""
     gray = cv.cvtColor(rgb, cv.COLOR_BGR2GRAY) if rgb.ndim == 3 else rgb
     grad = cv.morphologyEx(gray, cv.MORPH_GRADIENT, np.ones((3, 3), "B"))
-    paint = (gray > PAINT_GRAY) & (grad >= 8)
+    bright = (gray > PAINT_GRAY) & (grad >= 8)
+    sample = gray[valid.astype(bool)] if valid is not None and np.asarray(valid).any() else gray
+    floor = float(np.percentile(sample, 60)) if sample.size else 0.0
+    night = (gray > max(NIGHT_PAINT_GRAY, floor + 28.0)) & (grad >= NIGHT_PAINT_GRAD)
+    paint = bright | night
     if valid is not None:
         paint &= valid.astype(bool)
     return paint

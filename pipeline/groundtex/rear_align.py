@@ -90,12 +90,19 @@ def _frames(state):
     return unused_rows(state, "back")
 
 
+# Main's back-camera candidate. The fine grid already contains these values;
+# the fallback re-scores this pose and keeps it when its cost is lower.
+MAIN_BACK = dict(yaw=0.0, roll=0.0, cx=8.0)
+
+
 def _score(ctx, rows, cam="back"):
     cms = []
     for row in rows:
         view = View(ctx, cam, row["n"], row["t"])
         cms.extend(cm for cm, _region in paint(ctx, view))
-    if len(cms) < 4:
+    # Match main: a back score with fewer than 8 patches is not a score.
+    need = 8 if cam == "back" else 4
+    if len(cms) < need:
         return None
     values = np.asarray(cms, float)
     median = float(np.median(values))
@@ -125,6 +132,13 @@ def _improved(best, baseline, best_score, spec):
         return False
     if best_score["patches"] < max(4, int(0.75 * baseline["patches"])):
         return False
+    # Repeaters were not aligned on main. Apply one only when median and p90
+    # both drop, so a cost dip cannot move the right seam.
+    if spec.get("cam") in ("left_repeater", "right_repeater"):
+        return (
+            best_score["median_cm"] <= baseline["median_cm"] - spec["median_drop"]
+            and best_score["p90_cm"] <= baseline["p90_cm"] - spec["p90_drop"]
+        )
     # Apply a clear cost win that does not give back median or p90. The old
     # drop floors left a better back-camera trial unapplied. A cost dip under
     # 2 stays rejected.
@@ -133,6 +147,25 @@ def _improved(best, baseline, best_score, spec):
         and best_score["median_cm"] <= baseline["median_cm"]
         and best_score["p90_cm"] <= baseline["p90_cm"] + 0.25
     )
+
+
+def _prefer_lower_cost(trials, best, best_score):
+    """Keep the lowest-cost scored trial. Greedy order can miss a later yaw."""
+    chosen = best
+    chosen_score = best_score
+    for trial in trials:
+        scored = trial.get("score")
+        if scored is None or chosen_score is None:
+            if scored is not None and chosen_score is None:
+                chosen = dict(yaw=trial["yaw"], roll=trial["roll"], cx=trial["cx"])
+                chosen_score = scored
+            continue
+        if scored["patches"] < max(8, int(0.75 * chosen_score["patches"])):
+            continue
+        if scored["cost"] < chosen_score["cost"]:
+            chosen = dict(yaw=trial["yaw"], roll=trial["roll"], cx=trial["cx"])
+            chosen_score = scored
+    return chosen, chosen_score
 
 
 def align_camera(ctx, cam_name, rows, rig_path):
@@ -173,9 +206,20 @@ def align_camera(ctx, cam_name, rows, rig_path):
     yaw = best["yaw"]
     for roll in spec["roll"]:
         consider(yaw, roll, cx)
+    # Yaw and roll were only tried at the cx winner. Score them at the delivered
+    # cx too, and re-score main's back pose, then keep the lowest cost.
+    if cx != 0.0:
+        for yaw in spec["yaw"]:
+            consider(yaw, 0.0, 0.0)
+        for roll in spec["roll"]:
+            consider(0.0, roll, 0.0)
+    if cam_name == "back":
+        consider(MAIN_BACK["yaw"], MAIN_BACK["roll"], MAIN_BACK["cx"])
+    best, best_score = _prefer_lower_cost(trials, best, best_score)
 
     _apply(cam, base_T, base_p, 0.0, 0.0, 0.0)
-    improved = _improved(best, baseline, best_score, spec)
+    gate = dict(spec, cam=cam_name)
+    improved = _improved(best, baseline, best_score, gate)
     report = dict(
         cam=cam_name,
         frames=len(rows),
