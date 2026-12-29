@@ -534,6 +534,27 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(linked.is_file())
         self.assertTrue(self.clip.is_file())
 
+    def test_apply_leaves_unknown_secret_manifest_and_backups(self):
+        kept = {
+            "notes.txt": b"unknown-notes",
+            ".env": b"secret-env",
+            "credentials.json": b'{"synthetic":"not a real secret"}',
+            "token.json": b'{"synthetic":"not a real token"}',
+            "private.pem": b"synthetic-pem",
+            "manifest-123456789abc.json": b"{}\n",
+        }
+        for name, data in kept.items():
+            (self.run / name).write_bytes(data)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        for name, data in kept.items():
+            path = self.run / name
+            self.assertTrue(path.is_file(), name)
+            self.assertEqual(path.read_bytes(), data, name)
+        self.assertTrue((self.run / "run-manifest.json").is_file())
+        self.assertFalse(self.frame.exists())
+
     def test_unknown_secret_and_manifest_backup_are_kept(self):
         for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
             (self.run / name).write_bytes(b"keep")

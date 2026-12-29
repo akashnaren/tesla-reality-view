@@ -629,7 +629,7 @@ def cleanup(
     return {"ok": ok, "apply": apply, "runs": reports, "model_weights": weights}
 
 
-def prune_expired_failed_scratch(runs_root, apply=True, config=None, now=None, env=None):
+def prune_expired_failed_scratch(runs_root, apply=False, config=None, now=None, env=None):
     """On disk-pressure warn, delete expired failed-run scratch inside the work root."""
     cfg = config or load_config()
     runs_root = _authorize_root(runs_root, config=cfg, env=env)
