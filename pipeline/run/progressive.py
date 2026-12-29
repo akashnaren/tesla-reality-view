@@ -17,6 +17,7 @@ from transactions import (
     promote,
 )
 from drive import (
+    ART,
     FULL,
     PREVIEW,
     HERE,
@@ -30,6 +31,7 @@ from drive import (
     sources,
     exclusions,
 )
+from pipeline.storage.manifest import record_stage_outputs
 from clips import schedule
 from pipeline.storage.paths import safe_append, safe_mkdir, safe_write_text
 
@@ -249,6 +251,8 @@ def advance(base, root, env, m, manifest, lease, args, select):
                 atomic_json(manifest, m)
                 if gen:
                     promote(gen, place)
+                if k in ART and (base / "run-manifest.json").is_file():
+                    record_stage_outputs(base, place, ART[k])
                 r["status"] = "done"
                 atomic_json(manifest, m)
                 return place, key

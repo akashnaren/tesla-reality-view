@@ -197,6 +197,62 @@ def classify_kind(relative):
     return "intermediate"
 
 
+def record_written(file_path):
+    """Record a file the pipeline just wrote. A missing manifest is left alone."""
+    path = Path(file_path)
+    if path.name == MANIFEST_NAME or path.name.endswith(".tmp"):
+        return None
+    for parent in path.parents:
+        marker = parent / MANIFEST_NAME
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            contain_path(path, parent, allow_leaf_symlink=True)
+            manifest = record_file(parent, path)
+            return save_manifest(parent, manifest)
+        except (PathEscape, OSError, FileNotFoundError, ValueError):
+            return None
+    return None
+
+
+def record_stage_outputs(run_path, work_path, declared):
+    """Record the declared outputs of one stage writer. Do not scan other folders."""
+    run_path = Path(run_path)
+    work_path = Path(work_path)
+    if not (run_path / MANIFEST_NAME).is_file():
+        return None
+    manifest = load_manifest(run_path)
+    for relative in declared:
+        target = work_path / relative
+        if target.is_symlink() or not target.exists():
+            continue
+        if target.is_file():
+            candidates = [target]
+        elif target.is_dir():
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                current = Path(dirpath)
+                dirnames[:] = [
+                    name for name in dirnames if not (current / name).is_symlink()
+                ]
+                for name in filenames:
+                    child = current / name
+                    if child.is_symlink() and not is_under(child, run_path):
+                        continue
+                    candidates.append(child)
+        else:
+            continue
+        for child in candidates:
+            try:
+                contain_path(child, run_path, allow_leaf_symlink=True)
+            except PathEscape:
+                continue
+            if child.name == MANIFEST_NAME:
+                continue
+            manifest = record_file(run_path, child, manifest=manifest)
+    return save_manifest(run_path, manifest)
+
+
 def record_file(run_path, file_path, kind=None, manifest=None):
     run_path = Path(run_path)
     file_path = Path(file_path)
@@ -297,21 +353,11 @@ def refresh_manifest(run_path, manifest=None):
             unknown.add(rel)
         elif prior and prior.get("origin") == "pipeline":
             origin = "pipeline"
-        elif prior is None and not recording_open(manifest):
-            # A finished run does not claim a file that appeared after the
-            # closing refresh. Keep the path unknown without treating the
-            # directory as adopted, so a later resume can still record outputs.
-            origin = "unknown"
-        elif prior is None and unknown:
-            # A directory adopted with unknown files does not claim later
-            # strangers either, unless the pipeline recorded them.
-            origin = "unknown"
-            unknown.add(rel)
         else:
-            origin = "pipeline"
+            # A folder scan never marks a file generated. Only record_file,
+            # called by the writer, sets pipeline ownership.
+            origin = "unknown"
         files.append(_file_record(run_path, path, classify_kind(rel), origin=origin))
     manifest["files"] = files
     manifest["unknown_paths"] = sorted(unknown)
-    if (manifest.get("status") or "") not in OPEN_STATUSES:
-        manifest["record_outputs"] = False
     return save_manifest(run_path, manifest)

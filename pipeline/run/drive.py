@@ -39,7 +39,7 @@ if str(HOME) not in sys.path:
 from pipeline.common.render_target import require_render_host
 from pipeline.storage.config import cache_home, load_config as load_storage_config
 from pipeline.storage.disk import DiskPressureStop
-from pipeline.storage.manifest import refresh_manifest
+from pipeline.storage.manifest import record_stage_outputs, refresh_manifest
 from pipeline.storage.cleanup import prune_expired_failed_scratch
 from pipeline.storage.paths import (
     contain_run,
@@ -776,6 +776,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
                 if later in rec:
                     rec[later]["status"] = "stale"
             start = None
+            work = None
             try:
                 # inventory and sparse sequential clip decoding use no GPU. All other
                 # expensive stages (including CPU Ceres) share the installation lock.
@@ -902,6 +903,8 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
                 )
                 dump(p, m)
                 if (base / "run-manifest.json").is_file():
+                    if work is not None:
+                        record_stage_outputs(base, work, ART[k])
                     refresh_manifest(base)
             if a.only == k:
                 break

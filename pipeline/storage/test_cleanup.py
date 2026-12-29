@@ -21,8 +21,14 @@ from pipeline.storage.cleanup import (
 from pipeline.storage.drive_proof import verify_drive_proof
 from pipeline.storage.export import export_final
 from pipeline.storage.hashes import file_hashes
-from pipeline.storage.manifest import load_manifest, refresh_manifest, save_manifest
-from pipeline.storage.paths import PathEscape
+from pipeline.storage.manifest import (
+    load_manifest,
+    record_file,
+    record_stage_outputs,
+    refresh_manifest,
+    save_manifest,
+)
+from pipeline.storage.paths import PathEscape, safe_write_bytes
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
 
 GB = 1024 ** 3
@@ -58,6 +64,7 @@ class CleanupSafety(unittest.TestCase):
         self.frame = self.run / "frames" / "0001.png"
         self.frame.parent.mkdir()
         self.frame.write_bytes(b"frame")
+        save_manifest(self.run, record_file(self.run, self.frame))
         refresh_manifest(self.run)
 
     def tearDown(self):
@@ -110,6 +117,7 @@ class CleanupSafety(unittest.TestCase):
         outside.write_bytes(b"keep-me")
         link = self.run / "frames" / "escape.png"
         link.symlink_to(outside)
+        save_manifest(self.run, record_file(self.run, link))
         refresh_manifest(self.run)
         mark_encoded(self.run)
         refresh_manifest(self.run)
@@ -140,6 +148,7 @@ class CleanupSafety(unittest.TestCase):
     def test_partial_failure_keeps_going_and_reports(self):
         other = self.run / "frames" / "0002.png"
         other.write_bytes(b"frame2")
+        save_manifest(self.run, record_file(self.run, other))
         mark_encoded(self.run)
         refresh_manifest(self.run)
 
@@ -429,6 +438,7 @@ class CleanupSafety(unittest.TestCase):
             (tile, b"atlas-tile"),
         ):
             path.write_bytes(data)
+            save_manifest(self.run, record_file(self.run, path))
         return pose, road, atlas_hash, frames, tile
 
     def test_stage_hashes_and_align_inputs_survive_clean_encode(self):
@@ -619,6 +629,117 @@ class CleanupSafety(unittest.TestCase):
             cleanup(runs_root=self.root, apply=True)
             self.assertEqual(notes.read_bytes(), b"late notes")
             self.assertEqual(key.read_bytes(), b"synthetic-key")
+
+    def _survive_apply(self, path, payload):
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True)
+            self.assertEqual(path.read_bytes(), payload)
+
+    def test_file_written_while_running_survives_cleanup(self):
+        notes = self.run / "frames" / "notes.txt"
+        photo = self.run / "frames" / "user.png"
+        notes.write_bytes(b"late notes")
+        photo.write_bytes(b"user photo")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        self._survive_apply(notes, b"late notes")
+        self._survive_apply(photo, b"user photo")
+        self.assertFalse(self.frame.exists())
+
+    def test_file_written_after_encode_before_refresh_survives_cleanup(self):
+        mark_encoded(self.run)
+        notes = self.run / "frames" / "notes.txt"
+        key = self.run / "frames" / "id_rsa"
+        notes.write_bytes(b"late notes")
+        key.write_bytes(b"synthetic-key")
+        refresh_manifest(self.run)
+        self._survive_apply(notes, b"late notes")
+        self._survive_apply(key, b"synthetic-key")
+
+    def test_cleanup_before_sealing_refresh_keeps_a_later_notes_file(self):
+        mark_encoded(self.run)
+        notes = self.run / "frames" / "notes.txt"
+        notes.write_bytes(b"late notes")
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(notes.read_bytes(), b"late notes")
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(notes.read_bytes(), b"late notes")
+
+    def test_resume_does_not_adopt_a_file_added_while_running_was_stuck(self):
+        notes = self.run / "frames" / "notes.txt"
+        notes.write_bytes(b"late notes")
+        prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        self._survive_apply(notes, b"late notes")
+
+    def test_failed_refresh_does_not_adopt_a_notes_file(self):
+        notes = self.run / "frames" / "notes.txt"
+        notes.write_bytes(b"late notes")
+        mark_failed(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 25 * 3600
+        os.utime(notes, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertEqual(notes.read_bytes(), b"late notes")
+
+    def test_file_written_after_resume_survives_cleanup(self):
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        notes = self.run / "frames" / "after-resume.txt"
+        notes.write_bytes(b"after resume")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        self._survive_apply(notes, b"after resume")
+
+    def test_unrecorded_generation_hash_survives_aged_cleanup(self):
+        planted = (
+            self.run / ".generations" / "fp" / "work" / "run" / "stage-hashes" / "atlas.json"
+        )
+        planted.parent.mkdir(parents=True)
+        planted.write_bytes(b"user hash")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 31 * 24 * 3600
+        os.utime(planted, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertEqual(planted.read_bytes(), b"user hash")
+
+    def test_writer_record_lets_cleanup_delete_only_recorded_scratch(self):
+        written = self.run / "frames" / "written.png"
+        safe_write_bytes(written, b"pipeline-frame", self.run)
+        declared = self.run / "frames" / "declared.png"
+        declared.write_bytes(b"declared-frame")
+        record_stage_outputs(self.run, self.run, ["frames/declared.png"])
+        notes = self.run / "frames" / "notes.txt"
+        notes.write_bytes(b"late notes")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertFalse(written.exists())
+        self.assertFalse(declared.exists())
+        self.assertEqual(notes.read_bytes(), b"late notes")
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["frames/notes.txt"], "unknown")
 
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()
