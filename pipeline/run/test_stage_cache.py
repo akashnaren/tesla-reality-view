@@ -76,6 +76,44 @@ class StageHashCache(unittest.TestCase):
                 drive.digest(["atlas", {"flatfield": "auto", **changed}]),
             )
 
+    def test_lane_lock_and_repeater_align_change_the_atlas_cache_key(self):
+        drive = _drive()
+        base = drive.atlas_env_inputs({})
+        self.assertEqual(base["lane_lock"], "0")
+        self.assertEqual(base["repeater_align"], "0")
+        self.assertEqual(drive.atlas_env_inputs({"GT_LANE_LOCK": "0"})["lane_lock"], "0")
+        self.assertEqual(
+            drive.atlas_env_inputs({"GT_REPEATER_ALIGN": "yes"})["repeater_align"], "0"
+        )
+        for env_name, key in (
+            ("GT_LANE_LOCK", "lane_lock"),
+            ("GT_REPEATER_ALIGN", "repeater_align"),
+        ):
+            changed = drive.atlas_env_inputs({env_name: "1"})
+            self.assertEqual(changed[key], "1")
+            self.assertNotEqual(
+                drive.digest(["atlas", {"flatfield": "auto", **base}]),
+                drive.digest(["atlas", {"flatfield": "auto", **changed}]),
+            )
+
+    def test_rs_cams_changes_the_atlas_cache_key(self):
+        drive = _drive()
+        base = drive.atlas_env_inputs({})
+        self.assertEqual(base["cams"], "4")
+        for spelling in ("4", "", "yes"):
+            same = drive.atlas_env_inputs({"RS_CAMS": spelling})
+            self.assertEqual(same["cams"], "4")
+            self.assertEqual(
+                drive.digest(["atlas", {"flatfield": "auto", **base}]),
+                drive.digest(["atlas", {"flatfield": "auto", **same}]),
+            )
+        changed = drive.atlas_env_inputs({"RS_CAMS": "6"})
+        self.assertEqual(changed["cams"], "6")
+        self.assertNotEqual(
+            drive.digest(["atlas", {"flatfield": "auto", **base}]),
+            drive.digest(["atlas", {"flatfield": "auto", **changed}]),
+        )
+
     def test_fixture_rerun_keeps_every_stage_cached(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "install"
@@ -174,7 +212,7 @@ class StageHashCache(unittest.TestCase):
                 )
             if stage == "atlas":
                 inputs["flatfield"] = "auto"
-                inputs.update(drive.atlas_skip_inputs(env))
+                inputs.update(drive.atlas_env_inputs(env))
             if stage == "calibration":
                 masks = home / "calib/masks"
                 inputs["installed_masks"] = (
