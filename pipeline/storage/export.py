@@ -1,0 +1,68 @@
+"""Mark the final render ready for Google Drive upload. Does not upload or delete."""
+
+import shutil
+from pathlib import Path
+
+from pipeline.storage.hashes import file_hashes
+from pipeline.storage.manifest import load_manifest, record_file, save_manifest, stamp
+from pipeline.storage.paths import assert_inside_work_root, is_protected, same_file
+from pipeline.storage.workspace import locate_run
+
+
+class ExportError(ValueError):
+    """The final render cannot be marked ready."""
+
+
+def _is_source_clip(path, manifest):
+    for clip in manifest.get("source_clips", []):
+        if same_file(path, clip):
+            return True
+    return False
+
+
+def export_final(run_path, final_path, filename=None):
+    """Copy the final render into export/ and mark it ready for Drive upload.
+
+    Source TeslaCam clips are refused. The original final file is left in place.
+    """
+    run_path = Path(run_path)
+    final_path = Path(final_path)
+    if not final_path.is_file():
+        raise ExportError(f"final render missing: {final_path}")
+    if is_protected(final_path):
+        raise ExportError(f"refusing to export a protected path: {final_path}")
+    manifest = load_manifest(run_path)
+    if _is_source_clip(final_path, manifest):
+        raise ExportError("source TeslaCam clips are never exported as the final render")
+    if final_path.stat().st_size <= 0:
+        raise ExportError("final render is empty")
+    export_dir = run_path / "export"
+    export_dir.mkdir(exist_ok=True)
+    dest_name = filename or final_path.name
+    if "/" in dest_name or dest_name in {".", ".."}:
+        raise ExportError(f"invalid export filename: {dest_name!r}")
+    dest = export_dir / dest_name
+    if final_path.resolve() != dest.resolve():
+        shutil.copy2(final_path, dest)
+    assert_inside_work_root(dest, run_path)
+    hashes = file_hashes(dest)
+    record = {
+        "ready_for_drive": True,
+        "filename": dest_name,
+        "path": str(dest.relative_to(run_path)),
+        "size": hashes["size"],
+        "md5": hashes["md5"],
+        "sha256": hashes["sha256"],
+        "exported": stamp(),
+        "source": str(final_path),
+    }
+    manifest["export"] = record
+    manifest["status"] = "ready_for_drive"
+    record_file(run_path, dest, kind="final", manifest=manifest)
+    save_manifest(run_path, manifest)
+    return record
+
+
+def export_run(run_id, final_path, root=None, filename=None):
+    run_path = locate_run(run_id, root=root)
+    return export_final(run_path, final_path, filename=filename)
