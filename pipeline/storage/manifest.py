@@ -247,12 +247,17 @@ def refresh_manifest(run_path, manifest=None):
     for path in iter_temp_files(run_path):
         rel = str(path.relative_to(run_path))
         prior = previous.get(rel)
-        if prior and not recorded_file_matches(path, prior):
+        if (
+            prior
+            and rel != MANIFEST_NAME
+            and not recorded_file_matches(path, prior)
+        ):
             # A changed file stays on its old record. Refresh must not adopt
             # the replacement as a pipeline file that cleanup may delete.
+            # Do not add it to unknown_paths: that list means the directory
+            # was adopted, and it would mark later pipeline files unknown.
             kept = dict(prior)
             kept["origin"] = "unknown"
-            unknown.add(rel)
             files.append(kept)
             continue
         if rel in unknown or (prior and prior.get("origin") == "unknown"):
