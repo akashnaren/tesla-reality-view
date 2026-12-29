@@ -620,6 +620,30 @@ def lane_lock_enabled():
     return os.getenv("GT_LANE_LOCK") == "1"
 
 
+# Each skip stays off unless the matching variable is 1. Unset keeps the
+# export bytes that 760fa704 wrote.
+SKIP_DILATE = "TRV_SKIP_DILATE_OPAQUE"
+SKIP_EXPOSURE = "TRV_SKIP_REPEATER_EXPOSURE"
+SKIP_NEUTRALIZE = "TRV_SKIP_NEUTRALIZE_ASPHALT"
+
+
+def skip_export_pass(name):
+    return os.getenv(name) == "1"
+
+
+def finish_export_colour(bgr, alpha, labels, obs):
+    """Apply the three export passes unless that pass is skipped."""
+    out = bgr
+    if not skip_export_pass(SKIP_DILATE):
+        out = dilate_opaque_color(out, alpha)
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out = match_repeater_exposure(out, labels, obs)
+    if not skip_export_pass(SKIP_NEUTRALIZE):
+        covered = np.asarray(alpha) > 0
+        out = chroma.neutralize_asphalt(out, covered)
+    return out
+
+
 def lane_lock_summary(obs):
     """Applied count and each rejection reason, for the Mac run log."""
     reasons = {}
@@ -1319,18 +1343,22 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
             take = band & (nearest == oid)
             other[take] = owner_rgb[oid][take]
         out[:, :, :3] = feather_strip(out[:, :, :3], labels, other, radius=10)
-    out[:, :, :3] = dilate_opaque_color(out[:, :, :3], out[:, :, 3])
+    # Dilate stays before the gains, then exposure and neutralize, matching 760fa704.
+    if not skip_export_pass(SKIP_DILATE):
+        out[:, :, :3] = dilate_opaque_color(out[:, :, :3], out[:, :, 3])
     if TRACK_GAIN is not None:
         gain = TRACK_GAIN(origin, size, cell)
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
-    out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
     # Partial-alpha texels are scored by the original brown metric. Opaque-only
     # brown already passed when neutralize skipped alpha <= 250.
-    covered = out[:, :, 3] > 0
-    bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
-    out[:, :, :3] = bgr[:, :, ::-1]
+    if not skip_export_pass(SKIP_NEUTRALIZE):
+        covered = out[:, :, 3] > 0
+        bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
+        out[:, :, :3] = bgr[:, :, ::-1]
     if grade is not None:
         grade(out, k, origin, cell)
     import io

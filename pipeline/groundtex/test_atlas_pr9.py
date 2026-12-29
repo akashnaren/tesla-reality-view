@@ -532,6 +532,44 @@ class AtlasExportHunks(unittest.TestCase):
         np.testing.assert_array_equal(cleaned[paint], tile[paint])
 
 
+class ExportSkipSwitches(unittest.TestCase):
+    def _tile(self):
+        tile = np.full((48, 64, 3), (40, 42, 44), np.uint8)
+        tile[:, 32:] = (28, 32, 62)
+        tile[20:24, :] = 220
+        tile[:, 56:] = (26, 30, 60)
+        alpha = np.full((48, 64), 255, np.uint8)
+        alpha[:, 56:] = 80
+        labels = np.ones((48, 64), np.int32)
+        labels[:, 32:] = 2
+        obs = [dict(cam="back"), dict(cam="right_repeater")]
+        return tile, alpha, labels, obs
+
+    def _direct(self, tile, alpha, labels, obs):
+        out = atlas.dilate_opaque_color(tile, alpha)
+        out = atlas.match_repeater_exposure(out, labels, obs)
+        return chroma.neutralize_asphalt(out, alpha > 0)
+
+    def test_default_export_matches_the_unskipped_passes(self):
+        tile, alpha, labels, obs = self._tile()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in (
+                atlas.SKIP_DILATE,
+                atlas.SKIP_EXPOSURE,
+                atlas.SKIP_NEUTRALIZE,
+            ):
+                os.environ.pop(name, None)
+            got = atlas.finish_export_colour(tile, alpha, labels, obs)
+        np.testing.assert_array_equal(got, self._direct(tile, alpha, labels, obs))
+
+    def test_each_skip_changes_the_export_bytes(self):
+        tile, alpha, labels, obs = self._tile()
+        baseline = self._direct(tile, alpha, labels, obs)
+        for name in (atlas.SKIP_DILATE, atlas.SKIP_EXPOSURE, atlas.SKIP_NEUTRALIZE):
+            with mock.patch.dict(os.environ, {name: "1"}):
+                skipped = atlas.finish_export_colour(tile, alpha, labels, obs)
+            self.assertFalse(np.array_equal(skipped, baseline), name)
+
 class BaselineCompare(unittest.TestCase):
     def test_delta_subtracts_the_same_machine_summary(self):
         now = dict(

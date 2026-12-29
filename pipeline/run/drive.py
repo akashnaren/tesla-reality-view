@@ -193,6 +193,15 @@ def outputs(root, k):
 DRIVER_CONTRACT = "355118065116748adc05735f8e3696ed9848392970a6d4448f9a4842c4fc6c82"
 
 
+def atlas_skip_inputs(env):
+    """Atlas cache inputs for the three export skips. Only the value 1 skips a pass."""
+    return {
+        "skip_dilate_opaque": "1" if env.get("TRV_SKIP_DILATE_OPAQUE") == "1" else "0",
+        "skip_repeater_exposure": "1" if env.get("TRV_SKIP_REPEATER_EXPOSURE") == "1" else "0",
+        "skip_neutralize_asphalt": "1" if env.get("TRV_SKIP_NEUTRALIZE_ASPHALT") == "1" else "0",
+    }
+
+
 def sources(stage, legacy=None):
     names = {
         "inventory": ["ingest"],
@@ -564,6 +573,7 @@ def run(a):
             if k == "atlas":
                 flag = env.get("GT_FLATFIELD")
                 inputs["flatfield"] = flag if flag in ("0", "1") else "auto"
+                inputs.update(atlas_skip_inputs(env))
             if k == "calibration":
                 mask_path = HOME / "calib/masks"
                 inputs["installed_masks"] = (
