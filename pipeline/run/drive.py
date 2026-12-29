@@ -42,7 +42,9 @@ from pipeline.storage.disk import DiskPressureStop
 from pipeline.storage.manifest import refresh_manifest
 from pipeline.storage.cleanup import prune_expired_failed_scratch
 from pipeline.storage.paths import (
-    iter_files_nofollow,
+    contain_run,
+    default_runs_root,
+    iter_mp4_for_fingerprint,
     safe_append,
     safe_mkdir,
     safe_read_text,
@@ -522,49 +524,67 @@ def run(a):
     py = HOME / ".venv/bin/python"
     if not py.exists():
         raise ValueError(f"Studio installation not found: {py}")
-    try:
-        prepared = resume_base(
-            a.name, footage=src, config=storage_cfg, legacy_home=HOME
-        )
-    except DiskPressureStop as exc:
-        raise ValueError(f"disk pressure hard stop: {exc}") from exc
-    if prepared["disk"]["level"] == "warn":
-        print(
-            "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
-            flush=True,
-        )
-        prune_expired_failed_scratch(prepared["runs_root"], apply=True)
-    base = prepared["path"]
-    p = base / "manifest.json"
-    params = dict(footage=str(src), window=a.window, name=a.name)
-    raw = digest(
-        [
-            (str(q.relative_to(src)), q.stat().st_size, q.stat().st_mtime_ns)
-            for q in sorted(iter_files_nofollow(src, suffix=".mp4"))
-        ]
-    )
-    clock_path = src / "window-clock.json"
-    if clock_path.is_file():
-        raw = digest([raw, content_signature(clock_path)])
-    from clips import selection
-
-    clip_select = selection(a.clip)
-    stages = PREVIEW + (FULL if a.quality == "full" else [])
-    for k in [a.start, a.only]:
-        if k and k not in stages:
-            raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
     who = identity()
+    lock_base = _run_lock_base(a.name, storage_cfg)
+    with lock(lock_base / "runner.lock", False, who, drive=a.name) as runner_lease:
+        try:
+            prepared = resume_base(
+                a.name, footage=src, config=storage_cfg, legacy_home=HOME
+            )
+        except DiskPressureStop as exc:
+            raise ValueError(f"disk pressure hard stop: {exc}") from exc
+        if prepared["disk"]["level"] == "warn":
+            print(
+                "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
+                flush=True,
+            )
+            prune_expired_failed_scratch(prepared["runs_root"], apply=True)
+        base = prepared["path"]
+        p = base / "manifest.json"
+        params = dict(footage=str(src), window=a.window, name=a.name)
+        raw = digest(
+            [
+                (str(q.relative_to(src)), q.stat().st_size, q.stat().st_mtime_ns)
+                for q in sorted(iter_mp4_for_fingerprint(src))
+            ]
+        )
+        clock_path = src / "window-clock.json"
+        if clock_path.is_file():
+            raw = digest([raw, content_signature(clock_path)])
+        from clips import selection
+
+        clip_select = selection(a.clip)
+        stages = PREVIEW + (FULL if a.quality == "full" else [])
+        for k in [a.start, a.only]:
+            if k and k not in stages:
+                raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
+        try:
+            _run_locked(
+                a, base, p, src, params, raw, clip_select, stages, py, who, runner_lease
+            )
+        except BaseException:
+            mark_failed(base)
+            if (base / "run-manifest.json").is_file():
+                refresh_manifest(base)
+            raise
+
+
+def _run_lock_base(name, storage_cfg):
+    """Directory that will hold runner.lock. Created before resume_base mutates it."""
     try:
-        _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who)
-    except BaseException:
-        mark_failed(base)
-        if (base / "run-manifest.json").is_file():
-            refresh_manifest(base)
-        raise
+        return locate_run(name, config=storage_cfg, legacy_home=HOME)
+    except FileNotFoundError:
+        runs = default_runs_root(config=storage_cfg)
+        runs.mkdir(parents=True, exist_ok=True)
+        path = contain_run(runs, name)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
 
-def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
-    with lock(base / "runner.lock", False, who, drive=a.name) as runner_lease:
+def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runner_lease):
+    if runner_lease is None:
+        raise ValueError("runner lock must be held before resume")
+    if True:
         m = read(p) if p.exists() else {}
         fingerprint = digest([params, raw])
         old = m.get("fingerprint")

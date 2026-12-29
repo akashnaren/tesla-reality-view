@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 
 from pipeline.storage.config import expand_user_path, load_config, work_root
@@ -106,10 +107,23 @@ def authorize_runs_root(root, config=None, env=None):
     if abspath(root) == abspath(default):
         return root
     if storage_test_enabled(env):
+        if not _is_tmp_runs_root(root):
+            raise PathEscape(
+                "RS_STORAGE_TEST=1 accepts only a temporary work root"
+            )
         return root
     raise PathEscape(
         "non-default work root requires RS_STORAGE_TEST=1 (unit tests only)"
     )
+
+
+def _is_tmp_runs_root(root):
+    """True when root is inside the process temp directory. `/` is never allowed."""
+    root_abs = abspath(root)
+    if root_abs == Path("/"):
+        return False
+    tmp = abspath(tempfile.gettempdir())
+    return root_abs == tmp or _is_relative_to(root_abs, tmp)
 
 
 def resolved_root(root):
@@ -451,6 +465,7 @@ def exclusive_replace_copy(src, dest, root):
         raise PathEscape(f"copy source must be a real file: {src}")
     src_fd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW)
     try:
+        source_stat = os.fstat(src_fd)
         chunks = []
         while True:
             chunk = os.read(src_fd, 1024 * 1024)
@@ -459,7 +474,14 @@ def exclusive_replace_copy(src, dest, root):
             chunks.append(chunk)
     finally:
         os.close(src_fd)
-    return exclusive_replace_bytes(dest, b"".join(chunks), root)
+    exclusive_replace_bytes(dest, b"".join(chunks), root)
+    os.chmod(dest, stat.S_IMODE(source_stat.st_mode), follow_symlinks=False)
+    os.utime(
+        dest,
+        ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
+        follow_symlinks=False,
+    )
+    return dest
 
 
 def safe_write_bytes(dest, data, root):
@@ -701,4 +723,30 @@ def iter_files_nofollow(root, suffix=None):
             if path.is_symlink():
                 continue
             if suffix is None or path.suffix.lower() == suffix:
+                yield path
+
+
+def iter_mp4_for_fingerprint(root):
+    """Match the old fingerprint walk: include a symlink whose name ends in .mp4.
+
+    Directory symlinks are still not followed. Deletion and disk accounting keep
+    using iter_files_nofollow, which skips symlink files.
+    """
+    root = Path(root)
+    if not root.exists():
+        return
+    if root.is_symlink() or root.is_file():
+        if root.suffix.lower() == ".mp4" and root.is_file():
+            yield root
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames if not (current / name).is_symlink()
+        ]
+        for name in filenames:
+            path = current / name
+            if path.suffix.lower() != ".mp4":
+                continue
+            if path.is_symlink() or path.is_file():
                 yield path

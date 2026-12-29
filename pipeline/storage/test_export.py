@@ -99,7 +99,7 @@ class ExportFinal(unittest.TestCase):
         export_dir.mkdir()
         dest = export_dir / "final.mp4"
         os.link(precious, dest)
-        export_final(self.run, self.final)
+        export_final(self.run, self.final, replace=True)
         self.assertEqual(precious.read_bytes(), b"precious-user-video")
         self.assertEqual(dest.read_bytes(), b"final-render-bytes")
         self.assertEqual(precious.stat().st_nlink, 1)
@@ -109,7 +109,7 @@ class ExportFinal(unittest.TestCase):
         export_dir.mkdir()
         dest = export_dir / "final.mp4"
         os.link(self.clip, dest)
-        export_final(self.run, self.final)
+        export_final(self.run, self.final, replace=True)
         self.assertEqual(self.clip.read_bytes(), b"source-clip")
         self.assertEqual(dest.read_bytes(), b"final-render-bytes")
 
@@ -118,6 +118,21 @@ class ExportFinal(unittest.TestCase):
             export_run("../escaped", self.final, root=self.root)
         escaped = Path(self.tmp.name) / "escaped"
         self.assertFalse((escaped / "export" / "final.mp4").exists())
+
+    def test_secret_file_is_refused(self):
+        secret = Path(self.tmp.name) / "credentials.json"
+        secret.write_bytes(b'{"synthetic":"not a real secret"}')
+        with self.assertRaises(ExportError):
+            export_final(self.run, secret)
+        self.assertFalse((self.run / "export" / "credentials.json").exists())
+
+    def test_existing_export_is_kept_without_replace(self):
+        export_final(self.run, self.final)
+        other = Path(self.tmp.name) / "second.mp4"
+        other.write_bytes(b"second-render")
+        with self.assertRaises(ExportError):
+            export_final(self.run, other, filename="final.mp4")
+        self.assertEqual((self.run / "export" / "final.mp4").read_bytes(), b"final-render-bytes")
 
 
 if __name__ == "__main__":

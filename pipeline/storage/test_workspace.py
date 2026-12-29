@@ -299,6 +299,24 @@ class Workspace(unittest.TestCase):
         (self.footage / "escape").symlink_to(outside, target_is_directory=True)
         self.assertEqual(source_bytes(self.footage), len(b"synthetic-clip"))
 
+    def test_prepare_does_not_adopt_unknown_files(self):
+        self.root.mkdir()
+        existing = self.root / "existing"
+        existing.mkdir()
+        notes = existing / "notes.txt"
+        notes.write_bytes(b"pre-existing")
+        prepare_run(
+            "existing",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        manifest = load_manifest(existing)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["notes.txt"], "unknown")
+        self.assertTrue(notes.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

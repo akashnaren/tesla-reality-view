@@ -1,5 +1,7 @@
 """Run manifest: every temp file created under the work root is recorded here."""
 
+import fnmatch
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -39,7 +41,24 @@ def empty_manifest(run_id, run_path, source_clips=None):
         "drive_proof": None,
         "drive_proofs": [],
         "checksum_gate_passes": 0,
+        "unknown_paths": [],
     }
+
+
+SECRET_NAMES = {".env", "credentials.json"}
+SECRET_GLOBS = ("*.pem", "credentials*.json", "token*.json", "keys", "keys.*")
+
+
+def is_secret_name(name):
+    lowered = Path(name).name.lower()
+    if lowered in SECRET_NAMES or lowered.startswith(".env."):
+        return True
+    return any(fnmatch.fnmatch(lowered, pattern) for pattern in SECRET_GLOBS)
+
+
+def is_manifest_backup(relative):
+    name = Path(relative).name
+    return name.startswith("manifest-") and name.endswith(".json")
 
 
 def load_manifest(run_path):
@@ -64,19 +83,43 @@ def save_manifest(run_path, manifest):
     return manifest
 
 
-def _file_record(run_path, file_path, kind):
+def _file_digest(file_path):
+    path = Path(file_path)
+    if path.is_symlink() or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _file_record(run_path, file_path, kind, origin="pipeline"):
     rel = str(Path(file_path).relative_to(run_path))
     try:
-        size = Path(file_path).lstat().st_size
-        mtime = Path(file_path).lstat().st_mtime
+        info = Path(file_path).lstat()
+        size = info.st_size
+        mtime = info.st_mtime
     except OSError:
         size = 0
         mtime = 0
+    if is_secret_name(rel):
+        kind = "secret"
+    elif is_manifest_backup(rel) or rel == MANIFEST_NAME:
+        kind = "log"
     return {
         "path": rel,
         "kind": kind,
+        "origin": origin,
         "bytes": size,
         "mtime": mtime,
+        "sha256": _file_digest(file_path),
         "recorded": stamp(),
     }
 
@@ -130,8 +173,10 @@ def record_file(run_path, file_path, kind=None, manifest=None):
     rel = str(file_path.relative_to(run_path))
     kind = kind or classify_kind(rel)
     files = [f for f in manifest.get("files", []) if f.get("path") != rel]
-    files.append(_file_record(run_path, file_path, kind))
+    files.append(_file_record(run_path, file_path, kind, origin="pipeline"))
     manifest["files"] = files
+    unknown = [p for p in manifest.get("unknown_paths", []) if p != rel]
+    manifest["unknown_paths"] = unknown
     return manifest
 
 
@@ -161,14 +206,39 @@ def iter_temp_files(run_path):
             yield path
 
 
+def snapshot_unknown_paths(run_path):
+    """Paths already present before this run adopted the directory."""
+    run_path = Path(run_path)
+    found = []
+    if not run_path.is_dir() or run_path.is_symlink():
+        return found
+    for path in iter_temp_files(run_path):
+        found.append(str(path.relative_to(run_path)))
+    return found
+
+
 def refresh_manifest(run_path, manifest=None):
     run_path = Path(run_path)
     manifest = manifest if manifest is not None else load_manifest(run_path)
-    seen = set()
+    previous = {entry.get("path"): entry for entry in manifest.get("files", [])}
+    unknown = set(manifest.get("unknown_paths") or [])
     files = []
     for path in iter_temp_files(run_path):
         rel = str(path.relative_to(run_path))
-        seen.add(rel)
-        files.append(_file_record(run_path, path, classify_kind(rel)))
+        prior = previous.get(rel)
+        if rel in unknown or (prior and prior.get("origin") == "unknown"):
+            origin = "unknown"
+            unknown.add(rel)
+        elif prior and prior.get("origin") == "pipeline":
+            origin = "pipeline"
+        elif prior is None and unknown:
+            # A directory adopted with unknown files does not claim later
+            # strangers either, unless the pipeline recorded them.
+            origin = "unknown"
+            unknown.add(rel)
+        else:
+            origin = "pipeline"
+        files.append(_file_record(run_path, path, classify_kind(rel), origin=origin))
     manifest["files"] = files
+    manifest["unknown_paths"] = sorted(unknown)
     return save_manifest(run_path, manifest)

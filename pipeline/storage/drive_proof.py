@@ -100,7 +100,35 @@ def check_drive_metadata(local_path, metadata, config=None):
     }
 
 
-def verify_drive_proof(run_path, metadata, config=None):
+def fetch_drive_file(file_id, fetcher=None):
+    """Return live Drive metadata, or None when no fetcher is available.
+
+    This checkout has no Drive client. A missing fetch leaves the proof unverified.
+    """
+    if fetcher is None:
+        return None
+    return fetcher(file_id)
+
+
+def _live_matches(local_hashes, live):
+    if not isinstance(live, dict):
+        return False
+    live_id = live.get("id") or live.get("file.id")
+    if not live_id:
+        return False
+    try:
+        live_size = int(live.get("size"))
+    except (TypeError, ValueError):
+        return False
+    live_md5 = live.get("md5Checksum") or live.get("md5")
+    if live_size != local_hashes["size"] or live_size <= 0:
+        return False
+    if not live_md5 or str(live_md5).lower() != local_hashes["md5"]:
+        return False
+    return True
+
+
+def verify_drive_proof(run_path, metadata, config=None, fetcher=None):
     """Run the four Drive-proof checks and append the record. Never deletes."""
     cfg = config or load_config()
     run_path = Path(run_path)
@@ -121,27 +149,36 @@ def verify_drive_proof(run_path, metadata, config=None):
         or metadata.get("drive_url")
         or f"https://drive.google.com/file/d/{file_id}/view"
     )
+    live = fetch_drive_file(file_id, fetcher=fetcher)
+    verified = bool(live) and _live_matches(hashes, live) and (
+        (live.get("id") or live.get("file.id")) == file_id
+    )
+    if live is not None and not verified:
+        raise DriveProofError("live Drive file id, size, or md5 does not match")
     record = {
         "run_id": manifest["run_id"],
         "timestamp": stamp(),
         "filename": export["filename"],
+        "path": export["path"],
         "size": hashes["size"],
         "md5": hashes["md5"],
         "sha256": hashes["sha256"],
         "drive_file_id": file_id,
         "drive_url": drive_url,
         "metadata": checked["metadata"],
-        "verified": True,
+        "verified": verified,
+        "verification": "drive" if verified else "unverified",
     }
-    already = bool(manifest.get("drive_proof"))
-    proofs = list(manifest.get("drive_proofs") or [])
+    proofs = [
+        item
+        for item in (manifest.get("drive_proofs") or [])
+        if item.get("path") != export["path"]
+    ]
     proofs.append(record)
     manifest["drive_proofs"] = proofs
     manifest["drive_proof"] = record
-    manifest["checksum_gate_passes"] = 1 if not already else int(
-        manifest.get("checksum_gate_passes") or 1
-    )
-    manifest["status"] = "drive_verified"
+    manifest["checksum_gate_passes"] = 0
+    manifest["status"] = "drive_verified" if verified else "drive_unverified"
     save_manifest(run_path, manifest)
     if manifest.get("real_render"):
         from pipeline.storage.cleanup import record_rollout_pass
@@ -152,7 +189,41 @@ def verify_drive_proof(run_path, metadata, config=None):
     return record
 
 
-def reverify_stored_proof(run_path, config=None):
+def proof_for_path(manifest, relative):
+    for item in manifest.get("drive_proofs") or []:
+        if item.get("path") == relative:
+            return item
+    proof = manifest.get("drive_proof")
+    if isinstance(proof, dict) and proof.get("path") == relative:
+        return proof
+    return None
+
+
+def reverify_file_proof(run_path, relative, config=None, fetcher=None):
+    """Re-check one export path against its own stored proof and a live fetch."""
+    run_path = Path(run_path)
+    manifest = load_manifest(run_path)
+    proof = proof_for_path(manifest, relative)
+    if not isinstance(proof, dict):
+        raise DriveProofError(f"no Drive proof for {relative}")
+    if proof.get("verified") is not True:
+        raise DriveProofError(f"Drive proof for {relative} is unverified")
+    metadata = proof.get("metadata")
+    if not isinstance(metadata, dict):
+        raise DriveProofError("stored Drive proof has no metadata snapshot")
+    local = run_path / relative
+    contain_path(local, run_path)
+    checked = check_drive_metadata(local, metadata, config=config)
+    hashes = checked["hashes"]
+    if proof.get("md5") and proof["md5"] != hashes["md5"]:
+        raise DriveProofError("local final render changed after Drive proof")
+    live = fetch_drive_file(proof.get("drive_file_id"), fetcher=fetcher)
+    if live is None or not _live_matches(hashes, live):
+        raise DriveProofError(f"Drive proof for {relative} is unverified")
+    return checked
+
+
+def reverify_stored_proof(run_path, config=None, fetcher=None):
     """Re-hash the local file and re-run the four checks. Never trust a stored flag."""
     run_path = Path(run_path)
     if run_path.is_symlink():
@@ -166,9 +237,10 @@ def reverify_stored_proof(run_path, config=None):
     if not isinstance(metadata, dict):
         raise DriveProofError("stored Drive proof has no metadata snapshot")
     export = manifest.get("export") or {}
-    if not export.get("path"):
+    relative = proof.get("path") or export.get("path")
+    if not relative:
         raise DriveProofError("export path is missing")
-    local = run_path / export["path"]
+    local = run_path / relative
     contain_path(local, run_path)
     checked = check_drive_metadata(local, metadata, config=config)
     hashes = checked["hashes"]
@@ -176,6 +248,11 @@ def reverify_stored_proof(run_path, config=None):
         raise DriveProofError("local final render changed after Drive proof")
     if proof.get("size") and int(proof["size"]) != hashes["size"]:
         raise DriveProofError("local final render size changed after Drive proof")
+    if proof.get("verified") is True:
+        live = fetch_drive_file(proof.get("drive_file_id"), fetcher=fetcher)
+        if live is None or not _live_matches(hashes, live):
+            raise DriveProofError("stored Drive proof is unverified")
+    checked["verified"] = proof.get("verified") is True
     return checked
 
 

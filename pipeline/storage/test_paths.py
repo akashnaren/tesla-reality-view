@@ -8,10 +8,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from pipeline.run.safe_write import safe_copy
 from pipeline.storage.paths import (
     PathEscape,
     assert_inside_work_root,
     authorize_runs_root,
+    iter_mp4_for_fingerprint,
     contain_path,
     contain_run,
     exclusive_replace_bytes,
@@ -268,6 +270,33 @@ class PathGuards(unittest.TestCase):
             authorize_runs_root(self.root, env={"RS_STORAGE_TEST": "1"}),
             self.root,
         )
+
+    def test_storage_test_refuses_root_and_home(self):
+        with self.assertRaises(PathEscape):
+            authorize_runs_root("/", env={"RS_STORAGE_TEST": "1"})
+        with self.assertRaises(PathEscape):
+            authorize_runs_root(str(Path.home()), env={"RS_STORAGE_TEST": "1"})
+
+    def test_safe_copy_preserves_mode_and_mtime(self):
+        src = Path(self.tmp.name) / "classify"
+        src.write_bytes(b"#!/bin/sh\n")
+        src.chmod(0o755)
+        stamp = 1_700_000_000
+        os.utime(src, (stamp, stamp))
+        dest = self.run / "classify"
+        safe_copy(src, dest)
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(int(dest.stat().st_mtime), stamp)
+
+    def test_fingerprint_includes_symlinked_mp4(self):
+        footage = Path(self.tmp.name) / "TeslaCam"
+        footage.mkdir()
+        inner = footage / "inner"
+        inner.mkdir()
+        (inner / "b.mp4").write_bytes(b"clip")
+        (footage / "c.mp4").symlink_to(inner / "b.mp4")
+        names = sorted(p.name for p in iter_mp4_for_fingerprint(footage))
+        self.assertEqual(names, ["b.mp4", "c.mp4"])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ def main(argv=None):
     export.add_argument("--run-id", required=True)
     export.add_argument("--final", required=True)
     export.add_argument("--filename")
+    export.add_argument("--replace", action="store_true")
     export.add_argument("--work-root")
     prove = sub.add_parser("prove")
     prove.add_argument("--run-id", required=True)
@@ -45,7 +46,11 @@ def main(argv=None):
             return 0 if report["ok"] else 1
         if args.action == "export":
             record = export_run(
-                args.run_id, args.final, root=root, filename=args.filename
+                args.run_id,
+                args.final,
+                root=root,
+                filename=args.filename,
+                replace=args.replace,
             )
             print(json.dumps(record, indent=1))
             return 0

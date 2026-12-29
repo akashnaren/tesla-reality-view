@@ -3,7 +3,13 @@
 from pathlib import Path
 
 from pipeline.storage.hashes import file_hashes
-from pipeline.storage.manifest import load_manifest, record_file, save_manifest, stamp
+from pipeline.storage.manifest import (
+    is_secret_name,
+    load_manifest,
+    record_file,
+    save_manifest,
+    stamp,
+)
 from pipeline.storage.paths import (
     PathEscape,
     contain_path,
@@ -34,13 +40,16 @@ def _contain_run_path(run_path):
     return run_path
 
 
-def export_final(run_path, final_path, filename=None):
+def export_final(run_path, final_path, filename=None, replace=False):
     """Copy the final render into export/ and mark it ready for Drive upload.
 
     Source TeslaCam clips are refused. The original final file is left in place.
+    An existing export/<name> is left unchanged unless replace is true.
     """
     run_path = _contain_run_path(run_path)
     final_path = Path(final_path)
+    if is_secret_name(final_path.name) or (filename and is_secret_name(filename)):
+        raise ExportError(f"refusing to export a secret-looking file: {final_path.name}")
     if not final_path.is_file() or final_path.is_symlink():
         raise ExportError(f"final render missing: {final_path}")
     if is_protected(final_path):
@@ -66,6 +75,10 @@ def export_final(run_path, final_path, filename=None):
         contain_path(dest, run_path)
     if dest.is_symlink():
         raise PathEscape(f"export destination must not be a symlink: {dest}")
+    if dest.exists() and not replace:
+        raise ExportError(
+            f"export destination already exists: {dest.name}; pass replace to overwrite"
+        )
     if dest.exists() and same_file(final_path, dest):
         contain_path(dest, run_path)
     else:
@@ -89,6 +102,6 @@ def export_final(run_path, final_path, filename=None):
     return record
 
 
-def export_run(run_id, final_path, root=None, filename=None):
+def export_run(run_id, final_path, root=None, filename=None, replace=False):
     run_path = locate_run(run_id, root=root)
-    return export_final(run_path, final_path, filename=filename)
+    return export_final(run_path, final_path, filename=filename, replace=replace)
