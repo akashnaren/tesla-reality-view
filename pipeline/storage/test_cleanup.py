@@ -405,6 +405,118 @@ class CleanupSafety(unittest.TestCase):
             safe_delete(frames / "0001.png", self.run, manifest)
         self.assertEqual(victim.read_bytes(), b"outside-frame")
 
+    def _write_retained(self, prefix=""):
+        base = self.run / prefix if prefix else self.run
+        hashes = base / "work" / "run" / "stage-hashes"
+        align = base / "work" / "run" / "align-inputs" / "first-atlas"
+        hashes.mkdir(parents=True)
+        align.mkdir(parents=True)
+        pose = hashes / "poses.json"
+        road = hashes / "road.json"
+        atlas_hash = hashes / "atlas.json"
+        frames = base / "work" / "run" / "align-inputs" / "frames.json"
+        tile = align / "tile.png"
+        for path, data in (
+            (pose, b'{"poses":1}\n'),
+            (road, b'{"road":1}\n'),
+            (atlas_hash, b'{"atlas":1}\n'),
+            (frames, b"[]\n"),
+            (tile, b"atlas-tile"),
+        ):
+            path.write_bytes(data)
+        return pose, road, atlas_hash, frames, tile
+
+    def test_stage_hashes_and_align_inputs_survive_clean_encode(self):
+        from pipeline.storage.config import load_config
+        from pipeline.storage.manifest import classify_kind
+
+        cfg = load_config()
+        self.assertEqual(cfg["ttl_stage_hashes_days"], 30)
+        self.assertEqual(cfg["ttl_align_inputs_hours"], 72)
+        self.assertEqual(classify_kind("work/run/stage-hashes/poses.json"), "stage_hash")
+        self.assertEqual(
+            classify_kind("work/run/align-inputs/first-atlas/tile.png"), "align_input"
+        )
+        pose, road, atlas_hash, frames, tile = self._write_retained()
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertFalse(self.frame.exists())
+        for path in (pose, road, atlas_hash, frames, tile):
+            self.assertTrue(path.is_file(), path)
+        self.assertTrue(self.clip.is_file())
+
+    def test_align_inputs_kept_72h_then_deleted_hashes_kept_30_days(self):
+        pose, road, atlas_hash, frames, tile = self._write_retained()
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertTrue(tile.is_file())
+        old = time.time() - 73 * 3600
+        for path in (frames, tile):
+            os.utime(path, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertFalse(frames.exists())
+        self.assertFalse(tile.exists())
+        self.assertTrue(pose.is_file())
+        aged = time.time() - 31 * 24 * 3600
+        for path in (pose, road, atlas_hash):
+            os.utime(path, (aged, aged))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertFalse(pose.exists())
+        self.assertFalse(road.exists())
+        self.assertFalse(atlas_hash.exists())
+        self.assertTrue((self.run / "run-manifest.json").is_file())
+
+    def test_failed_run_keeps_align_inputs_past_scratch_ttl(self):
+        pose, _road, _atlas, frames, tile = self._write_retained()
+        mark_failed(self.run)
+        old = time.time() - 25 * 3600
+        os.utime(self.frame, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertFalse(self.frame.exists())
+        self.assertTrue(pose.is_file())
+        self.assertTrue(frames.is_file())
+        self.assertTrue(tile.is_file())
+
+    def test_generation_stage_hashes_and_align_inputs_use_retained_ttls(self):
+        prefix = ".generations/fp-atlas"
+        pose, _road, _atlas, frames, tile = self._write_retained(prefix)
+        other = self.run / prefix / "work" / "run" / "atlas" / "tile.png"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"live-atlas")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertTrue(pose.is_file())
+        self.assertTrue(frames.is_file())
+        self.assertTrue(tile.is_file())
+        self.assertTrue(other.is_file())
+        old = time.time() - 73 * 3600
+        os.utime(frames, (old, old))
+        os.utime(tile, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertFalse(frames.exists())
+        self.assertFalse(tile.exists())
+        self.assertTrue(pose.is_file())
+        self.assertTrue(other.is_file())
+
+    def test_warn_prune_keeps_fresh_hashes_and_align_inputs(self):
+        pose, _road, _atlas, frames, tile = self._write_retained()
+        mark_failed(self.run)
+        old = time.time() - 25 * 3600
+        os.utime(self.frame, (old, old))
+        refresh_manifest(self.run)
+        prune_expired_failed_scratch(self.root, apply=True, now=time.time())
+        self.assertFalse(self.frame.exists())
+        self.assertTrue(pose.is_file())
+        self.assertTrue(frames.is_file())
+        self.assertTrue(tile.is_file())
+
     def test_l1_hard_link_of_source_clip_is_kept(self):
         linked = self.run / "work.bin"
         os.link(self.clip, linked)

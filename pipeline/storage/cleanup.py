@@ -13,7 +13,12 @@ from pathlib import Path
 
 from pipeline.storage.config import load_config
 from pipeline.storage.drive_proof import DriveProofError, reverify_stored_proof
-from pipeline.storage.manifest import MANIFEST_NAME, load_manifest, refresh_manifest
+from pipeline.storage.manifest import (
+    MANIFEST_NAME,
+    load_manifest,
+    refresh_manifest,
+    retained_run_kind,
+)
 from pipeline.storage.paths import (
     PathEscape,
     abspath,
@@ -33,6 +38,7 @@ from pipeline.storage.paths import (
 SCRATCH_KINDS = {"scratch", "frame", "intermediate"}
 CACHE_KINDS = {"mesh", "splat", "archive"}
 LOG_KINDS = {"log"}
+RETAINED_KINDS = {"stage_hash", "align_input"}
 KEEP_NAMES = {MANIFEST_NAME, "manifest.json", "runner.lock"}
 KEEP_KINDS = {"published"}
 ROLLOUT_NAME = "cleanup-rollout.json"
@@ -173,8 +179,8 @@ def runner_lock_held(run_path):
 
 
 def classify_action(entry, manifest, config, now, rollout, verified=False, locked=False):
-    kind = entry.get("kind") or "intermediate"
     rel = entry.get("path") or ""
+    kind = retained_run_kind(rel) or entry.get("kind") or "intermediate"
     name = Path(rel).name
     status = manifest.get("status") or ""
     encoded = status in {"encoded", "ready_for_drive", "drive_verified"}
@@ -192,11 +198,26 @@ def classify_action(entry, manifest, config, now, rollout, verified=False, locke
     if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
         return "keep", "published scene retained"
 
-    if rel.startswith(".generations/") or "/.generations/" in f"/{rel}":
+    if kind not in RETAINED_KINDS and (
+        rel.startswith(".generations/") or "/.generations/" in f"/{rel}"
+    ):
         return "keep", "generation workspace retained"
 
-    if locked and kind in SCRATCH_KINDS | CACHE_KINDS | {"final"}:
+    if locked and kind in SCRATCH_KINDS | CACHE_KINDS | RETAINED_KINDS | {"final"}:
         return "keep", "runner.lock is present"
+
+    if kind == "stage_hash":
+        if age_d >= config["ttl_stage_hashes_days"]:
+            return "delete", "stage hash older than 30 days"
+        return "keep", "stage hash retained for 30 days"
+
+    if kind == "align_input":
+        finished = encoded or failed
+        if finished and age_h >= config["ttl_align_inputs_hours"]:
+            return "delete", "alignment inputs older than 72h"
+        if finished:
+            return "keep", "alignment inputs retained for 72h"
+        return "keep", "run still in progress"
 
     if kind == "final" or rel.startswith("export/"):
         if not verified:
@@ -452,7 +473,7 @@ def prune_expired_failed_scratch(runs_root, apply=True, config=None, now=None, e
         plan["actions"] = [
             item
             for item in plan["actions"]
-            if item["kind"] in SCRATCH_KINDS
+            if item["kind"] in SCRATCH_KINDS or item["kind"] == "align_input"
         ]
         reports.append(apply_plan(plan, apply=apply))
     return reports

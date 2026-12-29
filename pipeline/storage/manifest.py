@@ -81,10 +81,24 @@ def _file_record(run_path, file_path, kind):
     }
 
 
+def retained_run_kind(relative):
+    """Stage hashes and alignment inputs stay past a clean encode."""
+    rel = relative.replace("\\", "/")
+    padded = f"/{rel}/"
+    if rel.startswith("work/run/stage-hashes/") or "/work/run/stage-hashes/" in padded:
+        return "stage_hash"
+    if rel.startswith("work/run/align-inputs/") or "/work/run/align-inputs/" in padded:
+        return "align_input"
+    return None
+
+
 def classify_kind(relative):
     rel = relative.replace("\\", "/")
     name = Path(rel).name.lower()
     suffix = Path(rel).suffix.lower()
+    retained = retained_run_kind(rel)
+    if retained:
+        return retained
     if rel == MANIFEST_NAME or rel.endswith(".log") or "/logs/" in f"/{rel}":
         return "log"
     if rel.startswith("releases/") or "/releases/" in f"/{rel}":

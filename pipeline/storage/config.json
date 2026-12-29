@@ -14,6 +14,8 @@
   "ttl_model_weights_days": 30,
   "model_weight_size_cap_bytes": null,
   "ttl_logs_days": 30,
+  "ttl_stage_hashes_days": 30,
+  "ttl_align_inputs_hours": 72,
   "final_video_delete_mode": "report-only",
   "final_video_rollout_renders_required": 2,
   "cleanup_dry_run_default": true,
