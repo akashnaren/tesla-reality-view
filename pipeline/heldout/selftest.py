@@ -104,12 +104,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         build(root)
-        env = dict(
-            os.environ,
-            RS_HOLDOUT=HOLD,
-            PYTHONPATH=str(REPO),
-            RS_ALLOW_NON_MAC_RENDER="1",
-        )
+        env = dict(os.environ, RS_HOLDOUT=HOLD, PYTHONPATH=str(REPO), RS_ALLOW_NON_MAC_RENDER="1", RS=str(root / "another-drive"))
         subprocess.run([sys.executable, "-m", "pipeline.heldout.evaluate", "--out", "report"], cwd=root, env=env, check=True)
         got = json.loads((root / "report/summary.json").read_text())
     back = got["cameras"]["back"]["road_path"]
