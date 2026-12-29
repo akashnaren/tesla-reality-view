@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor
-from pipeline.storage.manifest import pipeline_wrote, record_written
+from pipeline.storage.manifest import pipeline_wrote, record_written, refuse_unrecorded_write
 
 from pipeline.common.cams import CAMS
 NAMES = {1: 'ver', 2: 'gear', 3: 'seq', 4: 'speed', 5: 'accel_pedal', 6: 'steer', 7: 'blink_l',
@@ -138,7 +138,8 @@ def main(root):
     clips = sorted(os.path.basename(p) for p in glob.glob(os.path.join(root, 'clips', '*')) if os.path.isdir(p))
     out = os.path.join(root, 'drive'); os.makedirs(out, exist_ok=True)
     counts_path = os.path.join(out, 'raw_tables.json')
-    if os.path.exists(counts_path) and '--force' not in sys.argv:
+    counts_recorded = refuse_unrecorded_write(counts_path)
+    if counts_recorded and '--force' not in sys.argv:
         raw = json.load(open(counts_path))
     else:
         # pass 1: count frames per file so running indices are known up front
@@ -184,6 +185,7 @@ def main(root):
     hm = np.concatenate([[heading[0]], 0.5 * (heading[1:] + heading[:-1])])
     x = np.cumsum(vm * dt * np.sin(hm)); y = np.cumsum(vm * dt * np.cos(hm))
     yaw = math.pi / 2 - heading
+    refuse_unrecorded_write(os.path.join(out, 'timeline.npz'))
     np.savez(os.path.join(out, 'timeline.npz'), t=t, seq=seq, x=x, y=y, yaw=yaw, speed=speed,
              heading=heading, gps_x=gx, gps_y=gy, lat=lat, lon=lon, steer=g('steer'),
              ax=g('ax'), ay=g('ay'), az=g('az'), ap=g('ap'), brake=g('brake'),
@@ -216,9 +218,11 @@ def main(root):
             row['ego_yaw'] = float(np.interp(tc, t, yaw)); row['ego_speed'] = float(np.interp(tc, t, speed))
             rows.append(row)
         cam_path = os.path.join(out, 'cams', cam + '.json')
+        refuse_unrecorded_write(cam_path)
         json.dump(rows, open(cam_path, 'w'))
         record_written(Path(cam_path).resolve())
         print(cam, 'frames', len(raw[cam]), 'with sei', len(rows), 't', round(rows[0]['t'], 3), round(rows[-1]['t'], 3))
+    refuse_unrecorded_write(os.path.join(out, 'meta.json'))
     json.dump({'fps': fps, 'seq0': seq0, 'origin_lat': lat0, 'origin_lon': lon0, 'seq_offsets': offsets,
                'sizes': sizes, 'cams': CAMS, 'clips': clips, 'duration_s': float(t[-1]),
                'distance_m': float(np.sum(vm * dt))}, open(os.path.join(out, 'meta.json'), 'w'), indent=1)

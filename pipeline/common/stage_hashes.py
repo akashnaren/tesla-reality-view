@@ -13,7 +13,12 @@ from pathlib import Path
 import numpy as np
 
 from pipeline.groundtex.rear_align import _frames
-from pipeline.storage.manifest import pipeline_wrote, record_written, run_manifest_parent
+from pipeline.storage.manifest import (
+    pipeline_wrote,
+    record_written,
+    refuse_unrecorded_write,
+    run_manifest_parent,
+)
 
 # Each stage owns one file. A later stage must not rewrite an earlier stage's
 # declared drive output, or resume marks the earlier stage invalid.
@@ -67,9 +72,11 @@ def hash_tree(path):
 def write_hashes(stage, update):
     path = hash_path(stage)
     path.parent.mkdir(parents=True, exist_ok=True)
-    doc = json.loads(path.read_text()) if path.is_file() else {}
-    doc.update(update)
+    recorded = refuse_unrecorded_write(path)
     tmp = path.with_suffix(".tmp")
+    refuse_unrecorded_write(tmp)
+    doc = json.loads(path.read_text()) if recorded and path.is_file() else {}
+    doc.update(update)
     tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
     tmp.replace(path)
     record_written(path.resolve())
@@ -120,7 +127,9 @@ def _copy_written(source, dest):
     if run_manifest_parent(source) is not None and not pipeline_wrote(source):
         return
     if dest.exists() or dest.is_symlink():
-        return
+        if run_manifest_parent(dest) is None:
+            return
+        refuse_unrecorded_write(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, dest)
     record_written(dest.resolve())
@@ -165,11 +174,9 @@ def snapshot_alignment_inputs(atlas="work/run/atlas", state="work/run/atlas-stat
     if "back" in rig_doc.get("cameras", {}) and (state / "observations.json").is_file():
         frames = [int(row["n"]) for row in _frames(state)]
     frames_path = dest / "frames.json"
-    if run_manifest_parent(frames_path) is None or (
-        not frames_path.exists() and not frames_path.is_symlink()
-    ):
-        frames_path.write_text(json.dumps(frames) + "\n")
-        record_written(frames_path.resolve())
+    refuse_unrecorded_write(frames_path)
+    frames_path.write_text(json.dumps(frames) + "\n")
+    record_written(frames_path.resolve())
     return write_hashes(
         "atlas",
         dict(
