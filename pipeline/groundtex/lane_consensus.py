@@ -79,7 +79,7 @@ def _median_shift(old_ridges, new_ridges):
         target = min(unused, key=lambda g: abs(_center(g) - _center(group)))
         if abs(_center(target) - _center(group)) > MATCH_M:
             continue
-        unused.remove(target)
+        unused.pop(next(i for i, group in enumerate(unused) if group is target))
         deltas.append(_center(target) - _center(group))
     if not deltas:
         return None
@@ -99,6 +99,7 @@ def overlap_shift(old, rgb, valid, origin, cell=CELL, along_axis=(0.0, 1.0), lef
     new_r = ridge_laterals(rgb, valid, origin, cell, along_axis, left_axis)
     matched = _median_shift(old_r, new_r)
     if matched is None:
+        stats["reason"] = "no ridges"
         return 0.0, 0.0, stats
     lateral, deltas = matched
     stats["ridges"] = len(deltas)

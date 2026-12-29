@@ -614,14 +614,41 @@ PREV = {}
 LANE_LOCK_CM = 1.5
 
 
+def lane_lock_summary(obs):
+    """Applied count and each rejection reason, for the Mac run log."""
+    reasons = {}
+    applied = 0
+    recorded = 0
+    for row in obs:
+        lock = (row.get("registration") or {}).get("lane_lock")
+        if not lock:
+            continue
+        recorded += 1
+        if lock.get("applied"):
+            applied += 1
+            reasons["applied"] = reasons.get("applied", 0) + 1
+        else:
+            reason = lock.get("reason") or "rejected"
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return dict(strips=len(obs), recorded=recorded, applied=applied, reasons=reasons)
+
+
 def _lane_lock(old, rgb, valid, A, stats, row, box):
     """Nudge a strip onto the canvas lane ridges when the residual is still large."""
     if valid is None or int(np.asarray(valid).sum()) < 80:
+        stats = dict(stats)
+        stats["lane_lock"] = dict(applied=False, reason="overlap too small")
         return A, stats
     h, w = valid.shape
     warped = cv.warpAffine(rgb, A, (w, h), flags=cv.INTER_LINEAR | cv.WARP_INVERSE_MAP)
     before = lane_consensus.residual_cm(old, warped, valid)
     if before is None or before < LANE_LOCK_CM:
+        stats = dict(stats)
+        stats["lane_lock"] = dict(
+            applied=False,
+            reason="residual below gate" if before is not None else "no residual",
+            before_cm=None if before is None else round(before, 3),
+        )
         return A, stats
     tr = inputs()[0]
     heading = tr.T_world_ego(row["t"])[:2, 0]
@@ -1261,6 +1288,7 @@ def run(t0, t1, workers):
     for i, j in canvas.dirty:
         np.save(W / "state" / f"{i}_{j}.npy", canvas.tiles[i, j])
     dump(W / "observations.json", obs)
+    dump(W / "lane-lock-summary.json", lane_lock_summary(obs))
     phases.append([t0, t1])
     tiles = sorted(manifest.values(), key=lambda e: e["id"])
     dump(

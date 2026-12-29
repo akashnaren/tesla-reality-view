@@ -111,6 +111,46 @@ class LaneConsensus(unittest.TestCase):
         after = lane_consensus.residual_cm(old, trial, valid)
         self.assertLess(after, before)
 
+    def test_unequal_ridge_lengths_match_without_comparing_arrays(self):
+        # The matched ridge is not the first unused array, and the two arrays
+        # have different lengths. list.remove would compare them by value.
+        old = np.vstack((
+            np.column_stack((np.zeros(73), np.linspace(-1.62, -1.50, 73))),
+            np.column_stack((np.zeros(4871), np.linspace(1.50, 1.62, 4871))),
+        ))
+        new = np.column_stack((np.zeros(900), np.linspace(1.58, 1.70, 900)))
+        matched = lane_consensus._median_shift(old, new)
+        self.assertIsNotNone(matched)
+        lateral, deltas = matched
+        self.assertEqual(len(deltas), 1)
+        self.assertLess(abs(lateral), 0.12)
+
+    def test_lane_lock_runs_on_strips_with_unequal_paint(self):
+        old = _strip(0)
+        new = _strip(2)
+        new[40:] = 42
+        valid = np.ones(old.shape[:2], bool)
+        A = np.array([[1, 0, 0], [0, 1, 0]], np.float32)
+        with mock.patch.object(atlas, "inputs", return_value=[_Heading()]):
+            locked, stats = atlas._lane_lock(
+                old, new, valid, A, {}, dict(t=0.0), (0, 0, 80, 64)
+            )
+        self.assertIn("lane_lock", stats)
+        summary = atlas.lane_lock_summary([dict(registration=stats)])
+        self.assertEqual(summary["recorded"], 1)
+        self.assertEqual(summary["applied"] + sum(v for k, v in summary["reasons"].items() if k != "applied"), 1)
+        if stats["lane_lock"].get("applied"):
+            trial = cv.warpAffine(
+                new, locked, (80, 64), flags=cv.INTER_NEAREST | cv.WARP_INVERSE_MAP
+            )
+            before = lane_consensus.residual_cm(old, new, valid)
+            after = lane_consensus.residual_cm(old, trial, valid)
+            self.assertIsNotNone(before)
+            self.assertIsNotNone(after)
+            self.assertLess(after, before)
+        else:
+            self.assertTrue(stats["lane_lock"].get("reason"))
+
     def test_compose_translation_adds_to_the_lock(self):
         A = np.array([[1, 0, 0.5], [0, 1, -0.2]], np.float32)
         out = lane_consensus.compose_translation(A, -1.5, 0.25)
