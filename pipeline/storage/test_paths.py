@@ -1,5 +1,6 @@
 """Path-escape and work-root guards. Temp dirs only."""
 
+import json
 import os
 import sys
 import tempfile
@@ -28,7 +29,7 @@ from pipeline.storage.paths import (
 RUN_DIR = Path(__file__).resolve().parents[1] / "run"
 if str(RUN_DIR) not in sys.path:
     sys.path.insert(0, str(RUN_DIR))
-from transactions import lock  # noqa: E402
+from transactions import begin, lock  # noqa: E402
 
 
 class PathGuards(unittest.TestCase):
@@ -207,6 +208,58 @@ class PathGuards(unittest.TestCase):
                 pass
         self.assertEqual(outside.read_text(), "keep-lock")
         self.assertTrue(lock_path.is_symlink())
+
+    def test_resume_allows_verified_begin_links_and_refuses_planted_ones(self):
+        generations = self.run / ".generations"
+        generations.mkdir()
+        previous = generations / "prev"
+        previous.mkdir()
+        (previous / "inventory.json").write_text('{"version": 1}\n')
+        (previous / "data" / "drive").mkdir(parents=True)
+        (previous / "data" / "drive" / "meta.json").write_text('{"fps": 36}\n')
+        pointer = self.run / "fingerprint"
+        pointer.symlink_to(previous, target_is_directory=True)
+        work = begin(pointer, "inventory", [])
+        self.assertTrue((work / "inventory.json").is_symlink())
+        self.assertTrue((work / "data").is_symlink())
+        previous_rs = os.environ.get("RS")
+        os.environ["RS"] = str(work)
+        try:
+            from pipeline.run.raw import write
+
+            write(work / "inventory.json", {"version": 2})
+            write(work / "data" / "drive" / "meta.json", {"fps": 30})
+            safe_mkdir(work / "data" / "drive" / "frames" / "front", work)
+        finally:
+            if previous_rs is None:
+                os.environ.pop("RS", None)
+            else:
+                os.environ["RS"] = previous_rs
+        self.assertFalse((work / "inventory.json").is_symlink())
+        self.assertEqual(json.loads((work / "inventory.json").read_text())["version"], 2)
+        self.assertEqual(json.loads((previous / "inventory.json").read_text())["version"], 1)
+        self.assertEqual(
+            json.loads((work / "data" / "drive" / "meta.json").read_text())["fps"],
+            30,
+        )
+        self.assertTrue((work / "data" / "drive" / "frames" / "front").is_dir())
+
+        outside = Path(self.tmp.name) / "outside-inventory.json"
+        outside.write_text('{"stolen": true}\n')
+        planted = work / "inventory.json"
+        planted.unlink()
+        planted.symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            safe_write_text(planted, '{"version": 3}\n', work)
+        self.assertEqual(outside.read_text(), '{"stolen": true}\n')
+
+        outside_data = Path(self.tmp.name) / "outside-data"
+        outside_data.mkdir()
+        (work / "data").unlink()
+        (work / "data").symlink_to(outside_data, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            safe_write_text(work / "data" / "drive" / "meta.json", '{"fps": 1}\n', work)
+        self.assertEqual(list(outside_data.iterdir()), [])
 
     def test_non_default_work_root_requires_storage_test_flag(self):
         with self.assertRaises(PathEscape):

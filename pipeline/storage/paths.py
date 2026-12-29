@@ -213,15 +213,136 @@ def _raise_open_error(exc, path):
     raise PathEscape(f"refusing unsafe path {path}: {exc}") from exc
 
 
+PIPELINE_SHARED_NAMES = frozenset({"data", "inventory.json"})
+
+
+def contain_lexical(path, root):
+    """Lexical containment only. Symlink policy is applied by the caller."""
+    root = Path(root)
+    path = Path(path)
+    if ".." in path.parts:
+        raise PathEscape(f"path contains '..': {path}")
+    refuse_symlink(root, "work root")
+    root_abs = abspath(root)
+    path_abs = abspath(path)
+    if path_abs != root_abs and not _is_relative_to(path_abs, root_abs):
+        raise PathEscape(f"path escapes work root: {path}")
+    return path_abs
+
+
+def containment_roots(root):
+    """Write root plus the run and .generations dirs that hold shared stage links."""
+    root_abs = abspath(root)
+    roots = [root_abs]
+    if root_abs.parent.name == ".generations":
+        roots.append(root_abs.parent)
+        roots.append(root_abs.parent.parent)
+    else:
+        generations = root_abs / ".generations"
+        if generations.is_dir() and not generations.is_symlink():
+            roots.append(abspath(generations))
+    return roots
+
+
+def _inside_any(path, roots):
+    path_abs = abspath(path)
+    for root in roots:
+        root_abs = abspath(root)
+        if path_abs == root_abs or _is_relative_to(path_abs, root_abs):
+            return True
+    return False
+
+
+def verified_pipeline_symlink(link, write_root):
+    """Return the resolved target of a begin()-created data/inventory link.
+
+    The link must sit at the generation root, keep the same basename, and
+    resolve to a real file or directory inside the run or .generations tree.
+    Any other symlink stays refused.
+    """
+    link = Path(link)
+    write_root = abspath(write_root)
+    if link.name not in PIPELINE_SHARED_NAMES:
+        return None
+    if abspath(link.parent) != write_root:
+        return None
+    if not link.is_symlink():
+        return None
+    try:
+        target = link.resolve(strict=True)
+    except OSError:
+        return None
+    if target.name != link.name:
+        return None
+    if not _inside_any(target, containment_roots(write_root)):
+        return None
+    if target.is_symlink():
+        return None
+    if link.name == "data" and not target.is_dir():
+        return None
+    if link.name == "inventory.json" and not target.is_file():
+        return None
+    return target
+
+
+def _open_contained_directory(target, roots):
+    target_abs = abspath(target)
+    for root in roots:
+        root_abs = abspath(root)
+        if target_abs != root_abs and not _is_relative_to(target_abs, root_abs):
+            continue
+        refuse_symlink(root_abs, "contained root")
+        dir_fd = _open_dir_nofollow(root_abs)
+        try:
+            if target_abs == root_abs:
+                return dir_fd
+            for part in target_abs.relative_to(root_abs).parts:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=dir_fd,
+                )
+                os.close(dir_fd)
+                dir_fd = next_fd
+            held = dir_fd
+            dir_fd = None
+            return held
+        except OSError as exc:
+            if dir_fd is not None:
+                os.close(dir_fd)
+            _raise_open_error(exc, target)
+    raise PathEscape(f"pipeline link target escapes contained roots: {target}")
+
+
+def _open_child_directory(dir_fd, part, logical, write_root):
+    try:
+        st = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise
+    if stat.S_ISLNK(st.st_mode):
+        target = verified_pipeline_symlink(logical, write_root)
+        if target is None or logical.name != "data":
+            raise PathEscape(f"symlink component refused: {logical}")
+        return _open_contained_directory(target, containment_roots(write_root))
+    if not stat.S_ISDIR(st.st_mode):
+        raise PathEscape(f"not a directory: {logical}")
+    return os.open(
+        part,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=dir_fd,
+    )
+
+
 def open_parent_nofollow(path, root):
     """Open the parent directory of path by walking from root with O_NOFOLLOW.
 
     Returns (dir_fd, leaf_name). The caller must close dir_fd. Later openat and
     renameat calls stay on this directory inode if the path is swapped.
+    A verified begin() `data/` symlink may be followed; other symlinks are refused.
     """
     path = Path(path)
     root = Path(root)
-    contain_path(path, root)
+    contain_lexical(path, root)
     root_abs = abspath(root)
     path_abs = abspath(path)
     rel = path_abs.relative_to(root_abs)
@@ -229,19 +350,29 @@ def open_parent_nofollow(path, root):
     if not parts:
         raise PathEscape(f"path has no leaf under work root: {path}")
     dir_fd = _open_dir_nofollow(root_abs)
+    logical = root_abs
     try:
         for part in parts[:-1]:
-            next_fd = os.open(
-                part,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=dir_fd,
-            )
+            logical = logical / part
+            next_fd = _open_child_directory(dir_fd, part, logical, root_abs)
             os.close(dir_fd)
             dir_fd = next_fd
     except OSError as exc:
         os.close(dir_fd)
         _raise_open_error(exc, path)
+    except Exception:
+        os.close(dir_fd)
+        raise
     return dir_fd, parts[-1]
+
+
+def _replace_verified_inventory_link(dir_fd, name, dest, root):
+    st = _lstat_at(dir_fd, name)
+    if st is None or not stat.S_ISLNK(st.st_mode):
+        return
+    if verified_pipeline_symlink(dest, root) is None or Path(dest).name != "inventory.json":
+        raise PathEscape(f"symlink refused: {dest}")
+    os.unlink(name, dir_fd=dir_fd)
 
 
 def _lstat_at(dir_fd, name):
@@ -283,7 +414,8 @@ def exclusive_replace_bytes(dest, data, root):
     Creates the temp file and renames it with dir_fd, so a swapped parent path
     cannot redirect the write. Never opens an existing destination inode.
     A hard-linked dest name is replaced; the other inode is left unchanged.
-    A symlink dest is refused.
+    A symlink dest is refused, except a verified begin() inventory.json link,
+    which is replaced by a new inode without writing the previous generation.
     """
     dest = Path(dest)
     root = Path(root)
@@ -291,6 +423,7 @@ def exclusive_replace_bytes(dest, data, root):
     tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     fd = None
     try:
+        _replace_verified_inventory_link(dir_fd, name, dest, root)
         _refuse_unsafe_leaf(_lstat_at(dir_fd, name), dest)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
@@ -369,30 +502,31 @@ def safe_read_text(path, root, encoding="utf-8", errors="strict"):
 
 
 def safe_mkdir(path, root):
-    """Create path as a real directory. Refuse a symlink at any component."""
+    """Create path as a real directory. Refuse a symlink at any component.
+
+    A verified begin() `data/` symlink may be followed into the shared directory.
+    """
     path = Path(path)
     root = Path(root)
     root_abs = abspath(root)
     path_abs = abspath(path)
     if path_abs != root_abs:
-        contain_path(path.parent, root)
+        contain_lexical(path.parent, root)
     if path_abs == root_abs:
         refuse_symlink(root_abs, "work root")
         if not root_abs.exists():
             root_abs.mkdir(parents=True, exist_ok=True)
         refuse_symlink(root_abs, "work root")
         return path_abs
-    contain_path(path, root)
+    contain_lexical(path, root)
     parts = path_abs.relative_to(root_abs).parts
     dir_fd = _open_dir_nofollow(root_abs)
+    logical = root_abs
     try:
         for part in parts:
+            logical = logical / part
             try:
-                next_fd = os.open(
-                    part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=dir_fd,
-                )
+                next_fd = _open_child_directory(dir_fd, part, logical, root_abs)
             except FileNotFoundError:
                 os.mkdir(part, 0o700, dir_fd=dir_fd)
                 next_fd = os.open(
@@ -485,6 +619,7 @@ def safe_open_write(path, root):
     tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     fd = None
     try:
+        _replace_verified_inventory_link(dir_fd, name, path, root)
         _refuse_unsafe_leaf(_lstat_at(dir_fd, name), path)
         fd = os.open(
             tmp_name,
