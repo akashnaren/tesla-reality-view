@@ -217,6 +217,27 @@ def snapshot_unknown_paths(run_path):
     return found
 
 
+def recorded_file_matches(path, entry):
+    """True when the file still matches the recorded hash, or size and mtime."""
+    path = Path(path)
+    if not isinstance(entry, dict):
+        return False
+    if not path.exists() and not path.is_symlink():
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    recorded_hash = entry.get("sha256")
+    if recorded_hash and path.is_file() and not path.is_symlink():
+        return _file_digest(path) == recorded_hash
+    size = entry.get("bytes")
+    mtime = entry.get("mtime")
+    if size is None or mtime is None:
+        return False
+    return info.st_size == int(size) and abs(info.st_mtime - float(mtime)) < 1e-3
+
+
 def refresh_manifest(run_path, manifest=None):
     run_path = Path(run_path)
     manifest = manifest if manifest is not None else load_manifest(run_path)
@@ -226,6 +247,14 @@ def refresh_manifest(run_path, manifest=None):
     for path in iter_temp_files(run_path):
         rel = str(path.relative_to(run_path))
         prior = previous.get(rel)
+        if prior and not recorded_file_matches(path, prior):
+            # A changed file stays on its old record. Refresh must not adopt
+            # the replacement as a pipeline file that cleanup may delete.
+            kept = dict(prior)
+            kept["origin"] = "unknown"
+            unknown.add(rel)
+            files.append(kept)
+            continue
         if rel in unknown or (prior and prior.get("origin") == "unknown"):
             origin = "unknown"
             unknown.add(rel)

@@ -127,13 +127,6 @@ class StageHashCache(unittest.TestCase):
                 # The fixture is synthetic. The Mac render gate stays in force
                 # for real footage; this override is the test-only path.
                 RS_ALLOW_NON_MAC_RENDER="1",
-                RS_STORAGE_TEST="1",
-                # Host free space must not fail this synthetic resume. The
-                # fixture stays small; the injected volume is the disk check.
-                RS_STORAGE_TEST_USAGE=(
-                    '{"total": 214748364800, "used": 53687091200, '
-                    '"free": 161061273600, "used_pct": 25, "free_gb": 150}'
-                ),
             )
             self._seed(home, footage, env)
             first = self._resume(home, footage, env)
