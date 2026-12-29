@@ -6,15 +6,19 @@ otherwise and two checksum-gate renders have passed. Source TeslaCam clips
 are never deleted. Published scenes and live symlink targets are never deleted.
 """
 
+import fcntl
 import json
 import os
 import time
 from pathlib import Path
 
 from pipeline.storage.config import load_config
-from pipeline.storage.drive_proof import DriveProofError, reverify_stored_proof
+from pipeline.storage.drive_proof import DriveProofError, reverify_file_proof
+from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import (
     MANIFEST_NAME,
+    is_manifest_backup,
+    is_secret_name,
     load_manifest,
     refresh_manifest,
     retained_run_kind,
@@ -40,6 +44,19 @@ CACHE_KINDS = {"mesh", "splat", "archive"}
 LOG_KINDS = {"log"}
 RETAINED_KINDS = {"stage_hash", "align_input"}
 KEEP_NAMES = {MANIFEST_NAME, "manifest.json", "runner.lock"}
+PIPELINE_DIRS = {
+    "frames",
+    "logs",
+    "work",
+    "export",
+    "mesh",
+    "depth",
+    "full",
+    "clips",
+    "out",
+    ".generations",
+    "releases",
+}
 KEEP_KINDS = {"published"}
 ROLLOUT_NAME = "cleanup-rollout.json"
 
@@ -72,7 +89,7 @@ def load_rollout(runs_root):
     return json.loads(path.read_text())
 
 
-def verified_rollout(runs_root, config=None):
+def verified_rollout(runs_root, config=None, fetcher=None):
     """Count real renders whose Drive proof still re-verifies. Ignore the receipt file."""
     runs = []
     for run_path in iter_run_dirs(runs_root):
@@ -82,7 +99,7 @@ def verified_rollout(runs_root, config=None):
             continue
         if not manifest.get("real_render"):
             continue
-        if not proof_is_current(run_path, config=config):
+        if not proof_is_current(run_path, config=config, fetcher=fetcher):
             continue
         run_id = manifest.get("run_id")
         try:
@@ -165,34 +182,156 @@ def pointed_by_live_symlink(path, targets):
     return False
 
 
-def proof_is_current(run_path, config=None):
+def file_proof_is_current(run_path, relative, config=None, fetcher=None):
     try:
-        reverify_stored_proof(run_path, config=config)
+        reverify_file_proof(run_path, relative, config=config, fetcher=fetcher)
         return True
     except (DriveProofError, PathEscape, OSError, ValueError, FileNotFoundError):
         return False
 
 
-def runner_lock_held(run_path):
+def proof_is_current(run_path, config=None, fetcher=None):
+    """True only when some export path has a live verified Drive copy."""
+    try:
+        manifest = load_manifest(run_path)
+    except (OSError, ValueError, PathEscape, FileNotFoundError):
+        return False
+    paths = []
+    for item in manifest.get("drive_proofs") or []:
+        if item.get("path"):
+            paths.append(item["path"])
+    proof = manifest.get("drive_proof") or {}
+    if proof.get("path") and proof["path"] not in paths:
+        paths.append(proof["path"])
+    return any(
+        file_proof_is_current(run_path, relative, config=config, fetcher=fetcher)
+        for relative in paths
+    )
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def runner_lock_held(run_path, config=None, now=None):
+    """A lock counts only while the kernel lock is held, or the receipt is live."""
     lock = Path(run_path) / "runner.lock"
-    return lock.exists() or lock.is_symlink()
+    if lock.is_symlink():
+        return True
+    if not lock.exists():
+        return False
+    cfg = config or load_config()
+    now = _now(now)
+    try:
+        fd = os.open(str(lock), os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return True
+    held_by_kernel = False
+    receipt = {}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held_by_kernel = True
+        else:
+            raw = os.read(fd, 65536).decode("utf-8", "replace")
+            try:
+                receipt = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                receipt = {}
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    if held_by_kernel:
+        return True
+    if receipt.get("state") != "held":
+        return False
+    if not _pid_alive(receipt.get("pid")):
+        return False
+    acquired = receipt.get("acquired_unix")
+    try:
+        age_h = _age_hours(acquired, now)
+    except (TypeError, ValueError):
+        return False
+    ttl = float(cfg.get("ttl_runner_lock_hours") or 168)
+    return age_h < ttl
 
 
-def classify_action(entry, manifest, config, now, rollout, verified=False, locked=False):
+def pipeline_owned(relative):
+    """True when the path sits in a directory the render pipeline writes."""
+    parts = Path(relative).parts
+    if not parts:
+        return False
+    head = parts[0]
+    if head in PIPELINE_DIRS:
+        return True
+    if len(head) == 16 and all(ch in "0123456789abcdef" for ch in head):
+        return True
+    return False
+
+
+def record_still_matches(path, entry):
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    recorded_hash = entry.get("sha256")
+    if recorded_hash and path.is_file() and not path.is_symlink():
+        try:
+            return file_hashes(path)["sha256"] == recorded_hash
+        except (OSError, PathEscape):
+            return False
+    size = entry.get("bytes")
+    mtime = entry.get("mtime")
+    if size is None or mtime is None:
+        return False
+    return info.st_size == int(size) and abs(info.st_mtime - float(mtime)) < 1e-3
+
+
+def classify_action(
+    entry, manifest, config, now, rollout, verified=False, locked=False, file_verified=False
+):
     rel = entry.get("path") or ""
     kind = retained_run_kind(rel) or entry.get("kind") or "intermediate"
     name = Path(rel).name
     status = manifest.get("status") or ""
-    encoded = status in {"encoded", "ready_for_drive", "drive_verified"}
+    encoded = status in {
+        "encoded",
+        "ready_for_drive",
+        "drive_verified",
+        "drive_unverified",
+    }
     failed = status == "failed"
     age_h = _age_hours(entry.get("mtime"), now)
     age_d = _age_days(entry.get("mtime"), now)
 
-    if name in KEEP_NAMES or rel == MANIFEST_NAME:
-        if kind in LOG_KINDS or name == MANIFEST_NAME:
-            if age_d >= config["ttl_logs_days"]:
-                return "delete", "log older than 30 days"
-            return "keep", "run log or manifest retained"
+    if (
+        entry.get("origin") == "unknown"
+        or kind == "secret"
+        or is_secret_name(rel)
+        or is_manifest_backup(rel)
+        or rel == MANIFEST_NAME
+        or name == MANIFEST_NAME
+        or not pipeline_owned(rel)
+    ):
+        return "keep", "unknown, secret, or manifest file retained"
+
+    if name in KEEP_NAMES:
         return "keep", "runner receipt retained"
 
     if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
@@ -220,8 +359,8 @@ def classify_action(entry, manifest, config, now, rollout, verified=False, locke
         return "keep", "run still in progress"
 
     if kind == "final" or rel.startswith("export/"):
-        if not verified:
-            return "keep", "final video kept until Drive proof is re-verified"
+        if not file_verified:
+            return "keep", "final video kept until its own Drive copy is verified"
         mode = config["final_video_delete_mode"]
         needed = config["final_video_rollout_renders_required"]
         passes = int(rollout.get("checksum_gate_passes") or 0)
@@ -277,7 +416,7 @@ def _authorize_root(runs_root, config=None, env=None):
     return authorize_runs_root(runs_root, config=config, env=env)
 
 
-def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None):
+def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetcher=None):
     cfg = config or load_config()
     run_path = Path(run_path)
     refuse_bot_box_root(run_path, config=cfg)
@@ -289,15 +428,27 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None):
     manifest = load_manifest(run_path)
     now = _now(now)
     rollout = rollout or {"checksum_gate_passes": 0, "runs": []}
-    verified = proof_is_current(run_path, config=cfg)
-    locked = runner_lock_held(run_path)
+    verified = proof_is_current(run_path, config=cfg, fetcher=fetcher)
+    locked = runner_lock_held(run_path, config=cfg, now=now)
     live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
     actions = []
     for entry in manifest.get("files") or []:
         rel = entry["path"]
         path = run_path / rel
+        file_verified = False
+        if (entry.get("kind") == "final") or str(rel).startswith("export/"):
+            file_verified = file_proof_is_current(
+                run_path, rel, config=cfg, fetcher=fetcher
+            )
         action, reason = classify_action(
-            entry, manifest, cfg, now, rollout, verified=verified, locked=locked
+            entry,
+            manifest,
+            cfg,
+            now,
+            rollout,
+            verified=verified,
+            locked=locked,
+            file_verified=file_verified,
         )
         try:
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
@@ -361,6 +512,7 @@ def apply_plan(plan, apply=False):
     failures = []
     for item in plan["actions"]:
         path = run_path / item["path"]
+        item_path = item["path"]
         if item["action"] == "keep":
             kept.append(item)
             continue
@@ -380,6 +532,18 @@ def apply_plan(plan, apply=False):
             if Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts:
                 raise PathEscape(f"manifest path escapes work root: {item['path']}")
             if path.exists() or path.is_symlink():
+                entry = next(
+                    (
+                        item
+                        for item in manifest.get("files") or []
+                        if item.get("path") == item_path
+                    ),
+                    None,
+                )
+                if entry is None or not record_still_matches(path, entry):
+                    raise CleanupError(
+                        f"refusing to delete changed file: {item['path']}"
+                    )
                 safe_delete(path, run_path, manifest, live_targets=live_targets)
             deleted.append(item)
         except (OSError, PathEscape, CleanupError) as exc:
@@ -428,13 +592,14 @@ def cleanup(
     config=None,
     now=None,
     env=None,
+    fetcher=None,
 ):
     cfg = config or load_config()
     if runs_root is None:
         runs_root = default_runs_root(config=cfg, env=env)
     else:
         runs_root = _authorize_root(runs_root, config=cfg, env=env)
-    rollout = verified_rollout(runs_root, config=cfg)
+    rollout = verified_rollout(runs_root, config=cfg, fetcher=fetcher)
     targets = []
     if run_id:
         targets = [contain_run(runs_root, run_id)]
@@ -448,7 +613,12 @@ def cleanup(
         if not (run_path / MANIFEST_NAME).is_file():
             continue
         plan = plan_run(
-            run_path, config=cfg, now=now, rollout=rollout, runs_root=runs_root
+            run_path,
+            config=cfg,
+            now=now,
+            rollout=rollout,
+            runs_root=runs_root,
+            fetcher=fetcher,
         )
         result = apply_plan(plan, apply=apply)
         result["run_id"] = plan["run_id"]

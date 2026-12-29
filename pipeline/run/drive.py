@@ -538,7 +538,7 @@ def run(a):
                 "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
                 flush=True,
             )
-            prune_expired_failed_scratch(prepared["runs_root"], apply=True)
+            prune_expired_failed_scratch(prepared["runs_root"], apply=False)
         base = prepared["path"]
         p = base / "manifest.json"
         params = dict(footage=str(src), window=a.window, name=a.name)

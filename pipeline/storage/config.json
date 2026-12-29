@@ -16,6 +16,7 @@
   "ttl_logs_days": 30,
   "ttl_stage_hashes_days": 30,
   "ttl_align_inputs_hours": 72,
+  "ttl_runner_lock_hours": 168,
   "final_video_delete_mode": "report-only",
   "final_video_rollout_renders_required": 2,
   "cleanup_dry_run_default": true,

@@ -1,11 +1,15 @@
 """Cleanup safety: dry-run, TTLs, path escapes, symlinks, partial failures."""
 
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "run"))
+from transactions import lock
 
 from pipeline.storage.cleanup import (
     cleanup,
@@ -172,8 +176,8 @@ class CleanupSafety(unittest.TestCase):
         refresh_manifest(self.run)
         result = cleanup(runs_root=self.root, apply=True)
         self.assertTrue(local.is_file())
-        reported = result["runs"][0]["reported"]
-        self.assertTrue(any(item["kind"] == "final" for item in reported))
+        kept = result["runs"][0]["kept"]
+        self.assertTrue(any(item["kind"] == "final" for item in kept))
 
     def test_intermediates_wait_for_drive_proof(self):
         mesh = self.run / "mesh" / "road.ply"
@@ -349,13 +353,14 @@ class CleanupSafety(unittest.TestCase):
         )
         state = load_rollout(self.root)
         self.assertEqual(state["checksum_gate_passes"], 0)
+        self.assertEqual(verified_rollout(self.root)["checksum_gate_passes"], 0)
 
     def test_m4_runner_lock_keeps_scratch_even_if_encoded(self):
-        (self.run / "runner.lock").write_text("held\n")
         mark_encoded(self.run)
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
-        self.assertTrue(self.frame.is_file())
+        with lock(self.run / "runner.lock", False, {"pid": os.getpid()}, drive="demo"):
+            cleanup(runs_root=self.root, apply=True)
+            self.assertTrue(self.frame.is_file())
 
     def test_m5_cleanup_refuses_override_without_test_flag(self):
         os.environ.pop("RS_STORAGE_TEST", None)
@@ -390,7 +395,7 @@ class CleanupSafety(unittest.TestCase):
         rollout.write_text('{"checksum_gate_passes": 2, "runs": ["a", "b"]}\n')
         cleanup(runs_root=self.root, apply=True, config=cfg)
         self.assertTrue(local.is_file())
-        self.assertEqual(verified_rollout(self.root, config=cfg)["checksum_gate_passes"], 1)
+        self.assertEqual(verified_rollout(self.root, config=cfg)["checksum_gate_passes"], 0)
 
     def test_r4_safe_delete_refuses_swapped_directory_symlink(self):
         outside = Path(self.tmp.name) / "outside-frames"
@@ -528,6 +533,48 @@ class CleanupSafety(unittest.TestCase):
         cleanup(runs_root=self.root, apply=True)
         self.assertTrue(linked.is_file())
         self.assertTrue(self.clip.is_file())
+
+    def test_unknown_secret_and_manifest_backup_are_kept(self):
+        for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
+            (self.run / name).write_bytes(b"keep")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
+            self.assertTrue((self.run / name).is_file(), name)
+        self.assertFalse(self.frame.exists())
+
+    def test_released_lock_does_not_block_cleanup(self):
+        with lock(self.run / "runner.lock", False, {"pid": os.getpid()}, drive="demo"):
+            pass
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time() + 31 * 86400)
+        self.assertTrue((self.run / "run-manifest.json").is_file())
+        self.assertFalse(self.frame.exists())
+
+    def test_replaced_file_is_not_deleted(self):
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        self.frame.unlink()
+        self.frame.write_bytes(b"user replacement")
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(self.frame.read_bytes(), b"user replacement")
+
+    def test_unverified_proof_does_not_delete_final(self):
+        local = self._prove()
+        from pipeline.storage.config import load_config
+
+        cfg = dict(load_config())
+        cfg["final_video_delete_mode"] = "auto"
+        cleanup(runs_root=self.root, apply=True, config=cfg)
+        self.assertTrue(local.is_file())
+
+    def test_disk_pressure_prune_call_is_dry_run(self):
+        source = Path(__file__).resolve().parents[1] / "run" / "drive.py"
+        text = source.read_text()
+        self.assertIn("prune_expired_failed_scratch(prepared[\"runs_root\"], apply=False)", text)
+        self.assertNotIn("prune_expired_failed_scratch(prepared[\"runs_root\"], apply=True)", text)
 
 
 if __name__ == "__main__":
