@@ -182,6 +182,34 @@ def pointed_by_live_symlink(path, targets):
     return False
 
 
+def _live_targets_covering(path, targets):
+    path_abs = abspath(path)
+    covering = []
+    for target in targets:
+        if path_abs == target:
+            covering.append(target)
+            continue
+        try:
+            path_abs.relative_to(target)
+        except ValueError:
+            continue
+        covering.append(target)
+    return covering
+
+
+def generation_jpeg_held_only_by_data_link(path, targets):
+    """True when the only live links covering this file are `data` directory links.
+
+    A later stage symlinks `data` to the ingest directory. That link keeps the
+    frames while a resume still needs them. It is not a reason to keep those
+    JPEGs after a verified export. Any other live target still keeps the file.
+    """
+    covering = _live_targets_covering(path, targets)
+    if not covering:
+        return False
+    return all(Path(target).name == "data" for target in covering)
+
+
 def file_proof_is_current(run_path, relative, config=None, fetcher=None):
     try:
         reverify_file_proof(run_path, relative, config=config, fetcher=fetcher)
@@ -348,15 +376,11 @@ def classify_action(
     if _generation_jpeg(rel) and kind == "frame":
         if locked:
             return "keep", "runner.lock is present"
-        if failed and age_h >= config["ttl_failed_scratch_hours"]:
-            return "delete", "failed-run frame older than 24h"
-        if failed:
-            return "keep", "failed-run frame retained for 24h"
-        if encoded and verified:
+        if failed or not encoded:
+            return "keep", "generation frame kept until a verified export"
+        if verified:
             return "delete", "extracted frame deleted after verified export"
-        if encoded:
-            return "keep", "extracted frame kept until Drive proof"
-        return "keep", "run still in progress"
+        return "keep", "extracted frame kept until Drive proof"
 
     if kind not in RETAINED_KINDS and (
         rel.startswith(".generations/") or "/.generations/" in f"/{rel}"
@@ -415,7 +439,28 @@ def classify_action(
     return "keep", "unclassified file retained"
 
 
-def safe_delete(path, run_path, manifest, live_targets=None):
+def _encoded_status(manifest):
+    return (manifest.get("status") or "") in {
+        "encoded",
+        "ready_for_drive",
+        "drive_verified",
+        "drive_unverified",
+    }
+
+
+def _may_delete_data_linked_jpeg(path, run_path, manifest, live_targets, verified):
+    if not verified or not _encoded_status(manifest):
+        return False
+    try:
+        relative = str(Path(path).relative_to(run_path))
+    except ValueError:
+        return False
+    if not _generation_jpeg(relative):
+        return False
+    return generation_jpeg_held_only_by_data_link(path, live_targets or [])
+
+
+def safe_delete(path, run_path, manifest, live_targets=None, verified=False):
     path = Path(path)
     run_path = Path(run_path)
     if is_source_clip(path, manifest):
@@ -424,7 +469,10 @@ def safe_delete(path, run_path, manifest, live_targets=None):
         raise CleanupError(f"refusing to delete protected path: {path}")
     contain_path(path, run_path, allow_leaf_symlink=True)
     if live_targets and pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
-        raise CleanupError(f"refusing to delete live symlink target: {path}")
+        if not _may_delete_data_linked_jpeg(
+            path, run_path, manifest, live_targets, verified
+        ):
+            raise CleanupError(f"refusing to delete live symlink target: {path}")
     if path.is_dir() and not path.is_symlink():
         raise CleanupError(f"refusing to recursively delete directory: {path}")
     unlink_contained(path, run_path, allow_leaf_symlink=True)
@@ -478,7 +526,13 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
             if is_source_clip(path, manifest):
                 action, reason = "keep", "source TeslaCam clip"
             elif pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
-                action, reason = "keep", "live symlink target retained"
+                if not (
+                    action == "delete"
+                    and _may_delete_data_linked_jpeg(
+                        path, run_path, manifest, live_targets, verified
+                    )
+                ):
+                    action, reason = "keep", "live symlink target retained"
         except PathEscape as exc:
             action, reason = "refuse", str(exc)
         actions.append(
@@ -497,6 +551,7 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
         "run_path": str(run_path),
         "actions": actions,
         "live_targets": [str(t) for t in live_targets],
+        "verified": verified,
     }
 
 
@@ -526,6 +581,7 @@ def apply_plan(plan, apply=False):
         raise PathEscape(f"run directory must not be a symlink: {run_path}")
     manifest = load_manifest(run_path)
     live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
+    verified = bool(plan.get("verified"))
     deleted = []
     reported = []
     kept = []
@@ -565,7 +621,13 @@ def apply_plan(plan, apply=False):
                     raise CleanupError(
                         f"refusing to delete changed file: {item['path']}"
                     )
-                safe_delete(path, run_path, manifest, live_targets=live_targets)
+                safe_delete(
+                    path,
+                    run_path,
+                    manifest,
+                    live_targets=live_targets,
+                    verified=verified,
+                )
             deleted.append(item)
         except (OSError, PathEscape, CleanupError) as exc:
             failures.append(dict(item, error=str(exc)))

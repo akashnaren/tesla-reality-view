@@ -9,11 +9,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "run"))
 
+from transactions import begin, initialize, promote
+
 from pipeline.storage.cleanup import cleanup
 from pipeline.storage.drive_proof import verify_drive_proof
 from pipeline.storage.export import export_final
 from pipeline.storage.hashes import file_hashes
-from pipeline.storage.manifest import record_written, refresh_manifest
+from pipeline.storage.manifest import load_manifest, record_written, refresh_manifest
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
 
 GB = 1024 ** 3
@@ -168,7 +170,81 @@ class FrameCleanup(unittest.TestCase):
         self._survive(notes, b"later notes")
         self._survive(secret, b"synthetic-key")
 
-    def test_failed_generation_jpeg_waits_24h(self):
+    def _drive_layout(self):
+        fingerprint = self.run / "0123456789abcdef"
+        initialize(fingerprint)
+        ingest = begin(fingerprint, "ingest", ["data"])
+        frames = ingest / "data" / "drive" / "frames" / "front"
+        frames.mkdir(parents=True)
+        jpeg = frames / "000001.jpg"
+        jpeg.write_bytes(b"ingest-jpeg")
+        meta = ingest / "data" / "drive" / "meta.json"
+        meta.write_text('{"fps": 36}\n')
+        record_written(jpeg)
+        record_written(meta)
+        promote(fingerprint, ingest)
+        poses = begin(fingerprint, "poses", ["work/poses", "poses"])
+        self.assertTrue((poses / "data").is_symlink())
+        promote(fingerprint, poses)
+        refresh_manifest(self.run)
+        return jpeg, meta, poses
+
+    def test_completed_drive_deletes_ingest_jpegs_after_verified_export(self):
+        jpeg, meta, poses = self._drive_layout()
+        unrecorded = jpeg.with_name("000002.jpg")
+        unrecorded.write_bytes(b"user-jpeg")
+        notes = jpeg.with_name("notes.txt")
+        notes.write_bytes(b"frame notes")
+        refresh_manifest(self.run)
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(jpeg.read_bytes(), b"ingest-jpeg")
+        self._prove()
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher)
+        self.assertFalse(jpeg.exists())
+        self.assertEqual(meta.read_text(), '{"fps": 36}\n')
+        self.assertEqual(unrecorded.read_bytes(), b"user-jpeg")
+        self.assertEqual(notes.read_bytes(), b"frame notes")
+        self.assertTrue((poses / "data").is_symlink())
+        self.assertTrue(self.clip.is_file())
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(
+            origins[str(unrecorded.relative_to(self.run))],
+            "unknown",
+        )
+
+    def test_resume_keeps_ingest_jpegs_a_later_stage_still_reads(self):
+        jpeg, meta, _poses = self._drive_layout()
+        self._prove()
+        prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher)
+        self.assertEqual(jpeg.read_bytes(), b"ingest-jpeg")
+        self.assertEqual(meta.read_text(), '{"fps": 36}\n')
+
+    def test_failed_generation_jpeg_stays_without_verified_export(self):
+        stale = self._jpeg("old")
+        record_written(stale)
+        mark_failed(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 25 * 3600
+        os.utime(stale, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertEqual(stale.read_bytes(), b"frame-jpeg")
+        self.assertTrue(self.clip.is_file())
+
+    def test_failed_generation_jpeg_stays_past_24h(self):
         stale = self._jpeg("old")
         record_written(stale)
         mark_failed(self.run)
@@ -179,7 +255,7 @@ class FrameCleanup(unittest.TestCase):
         os.utime(stale, (old, old))
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True, now=time.time())
-        self.assertFalse(stale.exists())
+        self.assertEqual(stale.read_bytes(), b"frame-jpeg")
         self.assertTrue(self.clip.is_file())
 
 
