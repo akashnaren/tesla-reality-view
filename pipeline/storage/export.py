@@ -9,6 +9,7 @@ from pipeline.storage.paths import (
     contain_path,
     exclusive_replace_copy,
     is_protected,
+    safe_mkdir,
     same_file,
 )
 from pipeline.storage.workspace import locate_run
@@ -53,7 +54,7 @@ def export_final(run_path, final_path, filename=None):
     if export_dir.is_symlink() or (export_dir.exists() and not export_dir.is_dir()):
         raise PathEscape(f"export directory must be a real directory: {export_dir}")
     contain_path(export_dir, run_path)
-    export_dir.mkdir(exist_ok=True)
+    safe_mkdir(export_dir, run_path)
     contain_path(export_dir, run_path)
     dest_name = filename or final_path.name
     if "/" in dest_name or dest_name in {".", ".."}:
