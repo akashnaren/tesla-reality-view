@@ -272,6 +272,25 @@ def pipeline_wrote(file_path):
     return False
 
 
+def refuse_unrecorded_write(file_path):
+    """Leave a preexisting file the pipeline did not record untouched.
+
+    A missing path may be written. A matching pipeline record may be rewritten.
+    A symlink is refused. Outside a run manifest, an existing regular file may
+    still be rewritten so fixture reruns keep working.
+    """
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if not (path.exists() or path.is_symlink()):
+        return False
+    if path.is_symlink():
+        raise FileExistsError(f"refusing to overwrite unrecorded file: {path}")
+    if run_manifest_parent(path) is not None and not pipeline_wrote(path):
+        raise FileExistsError(f"refusing to overwrite unrecorded file: {path}")
+    return True
+
+
 def record_file(run_path, file_path, kind=None, manifest=None):
     run_path = Path(run_path)
     file_path = Path(file_path)

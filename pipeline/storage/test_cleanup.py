@@ -984,6 +984,88 @@ class CleanupSafety(unittest.TestCase):
             cleanup(runs_root=self.root, apply=True, now=time.time())
             self.assertEqual(kept.read_bytes(), b"stray align")
 
+    def test_unrecorded_stage_hash_is_not_merged_or_overwritten(self):
+        hashes = self.run / "work" / "run" / "stage-hashes"
+        hashes.mkdir(parents=True)
+        planted = hashes / "atlas.json"
+        planted.write_text('{"user": true}\n')
+        poses = hashes / "poses.json"
+        poses.write_text('{"user": "poses"}\n')
+        road = hashes / "road.json"
+        road.write_text('{"user": "road"}\n')
+        owned = hashes / "owned.json"
+        owned.write_text('{"kept": true}\n')
+        record_written(owned)
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.run)
+            from pipeline.common.stage_hashes import write_hashes
+
+            with self.assertRaises(FileExistsError):
+                write_hashes("atlas", {"first_atlas": "nope"})
+            with self.assertRaises(FileExistsError):
+                write_hashes("poses", {"cross_tracks": "nope"})
+            with self.assertRaises(FileExistsError):
+                write_hashes("road", {"road_trajectory": "nope"})
+            self.assertEqual(planted.read_text(), '{"user": true}\n')
+            self.assertEqual(poses.read_text(), '{"user": "poses"}\n')
+            self.assertEqual(road.read_text(), '{"user": "road"}\n')
+            doc = write_hashes("owned", {"rig_after": "abc"})
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(doc["kept"], True)
+        self.assertEqual(doc["rig_after"], "abc")
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["work/run/stage-hashes/atlas.json"], "unknown")
+        self.assertEqual(origins["work/run/stage-hashes/poses.json"], "unknown")
+        self.assertEqual(origins["work/run/stage-hashes/road.json"], "unknown")
+        self.assertEqual(origins["work/run/stage-hashes/owned.json"], "pipeline")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(planted.read_text(), '{"user": true}\n')
+        self.assertEqual(poses.read_text(), '{"user": "poses"}\n')
+        self.assertEqual(road.read_text(), '{"user": "road"}\n')
+
+    def test_unrecorded_align_input_name_is_not_overwritten(self):
+        atlas = self.run / "work" / "run" / "atlas" / "tiles"
+        atlas.mkdir(parents=True)
+        owned = atlas / "0_0.png"
+        owned.write_bytes(b"tile")
+        record_written(owned)
+        (self.run / "work" / "run" / "atlas-state").mkdir(parents=True)
+        (self.run / "calib").mkdir()
+        observations = self.run / "work" / "run" / "atlas-state" / "observations.json"
+        observations.write_bytes(b"[]\n")
+        record_written(observations)
+        rig = self.run / "calib" / "rig.json"
+        rig.write_bytes(b'{"cameras":{}}\n')
+        record_written(rig)
+        dest = self.run / "work" / "run" / "align-inputs"
+        dest.mkdir(parents=True)
+        planted = dest / "observations.json"
+        planted.write_bytes(b"user-observations")
+        frames = dest / "frames.json"
+        frames.write_bytes(b"user-frames")
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.run)
+            from pipeline.common.stage_hashes import snapshot_alignment_inputs
+
+            with self.assertRaises(FileExistsError):
+                snapshot_alignment_inputs()
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(planted.read_bytes(), b"user-observations")
+        self.assertEqual(frames.read_bytes(), b"user-frames")
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins["work/run/align-inputs/observations.json"], "unknown")
+        self.assertEqual(origins["work/run/align-inputs/frames.json"], "unknown")
+
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()
         from pipeline.storage.config import load_config
