@@ -1209,10 +1209,9 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
-    if os.getenv("GT_ATLAS_NEUTRALIZE", "1") != "0":
-        covered = out[:, :, 3] > 250
-        bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
-        out[:, :, :3] = bgr[:, :, ::-1]
+    covered = out[:, :, 3] > 250
+    bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
+    out[:, :, :3] = bgr[:, :, ::-1]
     if grade is not None:
         grade(out, k, origin, cell)
     import io
@@ -1261,28 +1260,24 @@ def run(t0, t1, workers):
         for p in (W / "state").glob("*.npy"):
             canvas.tiles[tuple(map(int, p.stem.split("_")))] = np.load(p)
     seen = {(r["cam"], r["n"]) for r in obs}
-    reexport = os.getenv("GT_ATLAS_REEXPORT") == "1"
-    rows = [] if reexport else [r for r in schedule(t0, t1) if (r["cam"], r["n"]) not in seen]
+    rows = [r for r in schedule(t0, t1) if (r["cam"], r["n"]) not in seen]
     print("start", t0, t1, "sources", len(rows), flush=True)
     ts = time.monotonic()
-    if reexport:
-        canvas.dirty = set(canvas.tiles)
-    else:
-        with ThreadPoolExecutor(workers) as ex:
-            for j in range(0, len(rows), workers * 2):
-                batch = rows[j : j + workers * 2]
-                for r, chunk in zip(batch, ex.map(coarse, batch)):
-                    integrate(canvas, obs, r, chunk)
-                if j % (workers * 24) == 0:
-                    print(
-                        "source",
-                        j,
-                        rows[j]["cam"],
-                        len(canvas.tiles),
-                        "elapsed",
-                        round(time.monotonic() - ts),
-                        flush=True,
-                    )
+    with ThreadPoolExecutor(workers) as ex:
+        for j in range(0, len(rows), workers * 2):
+            batch = rows[j : j + workers * 2]
+            for r, chunk in zip(batch, ex.map(coarse, batch)):
+                integrate(canvas, obs, r, chunk)
+            if j % (workers * 24) == 0:
+                print(
+                    "source",
+                    j,
+                    rows[j]["cam"],
+                    len(canvas.tiles),
+                    "elapsed",
+                    round(time.monotonic() - ts),
+                    flush=True,
+                )
     dirty = {
         k
         for i, j in canvas.dirty

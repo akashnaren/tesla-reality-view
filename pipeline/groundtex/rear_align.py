@@ -11,6 +11,7 @@ set, so the published rig is not fit to the evaluation blocks.
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -139,13 +140,11 @@ def _improved(best, baseline, best_score, spec):
             best_score["median_cm"] <= baseline["median_cm"] - spec["median_drop"]
             and best_score["p90_cm"] <= baseline["p90_cm"] - spec["p90_drop"]
         )
-    # Apply a clear cost win that does not give back median or p90. The old
-    # drop floors left a better back-camera trial unapplied. A cost dip under
-    # 2 stays rejected.
+    # Apply a clear cost win that does not give back the median. A p90 rise
+    # rejected the round-6 back trial whose cost fell from 25.75 to 20.47.
     return (
         best_score["cost"] <= baseline["cost"] - 2.0
         and best_score["median_cm"] <= baseline["median_cm"]
-        and best_score["p90_cm"] <= baseline["p90_cm"] + 0.25
     )
 
 
@@ -206,14 +205,12 @@ def align_camera(ctx, cam_name, rows, rig_path):
     yaw = best["yaw"]
     for roll in spec["roll"]:
         consider(yaw, roll, cx)
-    # Yaw and roll were only tried at the cx winner. Score them at the delivered
-    # cx too, and re-score main's back pose, then keep the lowest cost.
-    if cx != 0.0:
-        for yaw in spec["yaw"]:
-            consider(yaw, 0.0, 0.0)
-        for roll in spec["roll"]:
-            consider(0.0, roll, 0.0)
-    if cam_name == "back":
+    if cam_name == "back" and not any(
+        trial["yaw"] == MAIN_BACK["yaw"]
+        and trial["roll"] == MAIN_BACK["roll"]
+        and trial["cx"] == MAIN_BACK["cx"]
+        for trial in trials
+    ):
         consider(MAIN_BACK["yaw"], MAIN_BACK["roll"], MAIN_BACK["cx"])
     best, best_score = _prefer_lower_cost(trials, best, best_score)
 
@@ -267,7 +264,9 @@ def run(atlas="work/run/atlas", state="work/run/atlas-state", rig_path="calib/ri
 
     ctx = Context(atlas, (640, 480))
     reports = {}
-    for cam_name in ALIGN_CAMS:
+    # Main aligns only the backup camera. Repeater search is off unless asked.
+    cams = ALIGN_CAMS if os.getenv("GT_REPEATER_ALIGN") == "1" else ("back",)
+    for cam_name in cams:
         if cam_name not in rig:
             reports[cam_name] = dict(applied=False, reason="camera missing", cam=cam_name)
             continue

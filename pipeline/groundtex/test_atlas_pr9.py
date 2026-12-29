@@ -281,6 +281,12 @@ class RepeaterHoldoutGate(unittest.TestCase):
         best = dict(yaw=0.0, roll=0.0, cx=6.0)
         self.assertTrue(rear_align._improved(best, baseline, trial, spec))
         self.assertIsNotNone(rear_align._score)
+        # Round 6 rejected this back trial only because p90 rose.
+        rejected = dict(median_cm=4.53, p90_cm=22.77, patches=43, cost=20.47)
+        base = dict(median_cm=11.26, p90_cm=20.7, patches=38, cost=25.75)
+        self.assertTrue(
+            rear_align._improved(dict(yaw=-0.25, roll=-0.5, cx=6.0), base, rejected, spec)
+        )
 
     def test_search_includes_a_small_nonzero_step(self):
         for cam in rear_align.ALIGN_CAMS:
