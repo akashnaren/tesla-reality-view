@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor
-from pipeline.storage.manifest import record_written
+from pipeline.storage.manifest import pipeline_wrote, record_written
 
 from pipeline.common.cams import CAMS
 NAMES = {1: 'ver', 2: 'gear', 3: 'seq', 4: 'speed', 5: 'accel_pedal', 6: 'steer', 7: 'blink_l',
@@ -85,6 +85,25 @@ def record_created_frame(frame_path, existed_before, wrote):
         record_written(Path(frame_path).resolve())
 
 
+def prepare_frame_write(frame_path):
+    """Allow a new frame, or a rewrite of a frame the pipeline still owns.
+
+    A preexisting file the pipeline did not record is left untouched and the
+    write fails, so a rerun cannot replace user bytes with a decoded frame.
+    """
+    path = Path(frame_path)
+    existed = path.exists() or path.is_symlink()
+    if existed and not pipeline_wrote(path):
+        raise FileExistsError(f"refusing to overwrite unrecorded frame: {path}")
+    return existed
+
+
+def finish_frame_write(frame_path, wrote):
+    """Record a successful frame write, including a rewrite of a recorded frame."""
+    if wrote:
+        record_written(Path(frame_path).resolve())
+
+
 def do_file(args):
     path, outdir, start_n, quality = args
     os.makedirs(outdir, exist_ok=True)
@@ -97,9 +116,11 @@ def do_file(args):
         sei, pts = pending[frame.pts].popleft()
         img = frame.to_ndarray(format='bgr24')
         frame_path = os.path.join(outdir, f'{n:06d}.jpg')
-        existed = os.path.lexists(frame_path)
+        prepare_frame_write(frame_path)
         wrote = cv2.imwrite(frame_path, img, [cv2.IMWRITE_JPEG_QUALITY, quality])
-        record_created_frame(frame_path, existed_before=existed, wrote=wrote)
+        if not wrote:
+            raise IOError(frame_path)
+        finish_frame_write(frame_path, wrote)
         r = {'n': n, 'idx': idx, 'pts': pts}; r.update(sei or {})
         rows.append(r); n += 1; idx += 1
     for pkt in c.demux(st):
