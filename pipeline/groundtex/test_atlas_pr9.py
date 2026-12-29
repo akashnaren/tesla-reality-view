@@ -208,6 +208,13 @@ class AsphaltChroma(unittest.TestCase):
         dst = np.log(cleaned.astype(np.float32) + 1.0).mean(-1)
         self.assertLess(float(np.median(np.abs(dst - src))), 0.04)
 
+    def test_lane_lock_stays_off_unless_the_flag_is_set(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GT_LANE_LOCK", None)
+            self.assertFalse(atlas.lane_lock_enabled())
+        with mock.patch.dict(os.environ, {"GT_LANE_LOCK": "1"}):
+            self.assertTrue(atlas.lane_lock_enabled())
+
     def test_red_cast_ignores_lane_paint(self):
         rgb = np.full((8, 8, 3), (30, 34, 60), np.uint8)
         rgb[3:5, 3:5] = 230

@@ -614,6 +614,11 @@ PREV = {}
 LANE_LOCK_CM = 1.0
 
 
+def lane_lock_enabled():
+    """Lane lock stays off unless GT_LANE_LOCK=1. Main has no lock."""
+    return os.getenv("GT_LANE_LOCK") == "1"
+
+
 def lane_lock_summary(obs):
     """Applied count and each rejection reason, for the Mac run log."""
     reasons = {}
@@ -1055,7 +1060,8 @@ def integrate(canvas, obs, r, chunk):
             else:
                 stats = dict(stats)
                 stats["fallback_rejected"] = True
-    A, stats = _lane_lock(old_reg, rgb_reg, ov, A, stats, r, box)
+    if lane_lock_enabled():
+        A, stats = _lane_lock(old_reg, rgb_reg, ov, A, stats, r, box)
     pivot = np.array([w / 2, h / 2])
     shift = A[:, :2] @ pivot + A[:, 2] - pivot
     r["pivot"] = list((np.array([x, y]) + pivot + 0.5) * C)
@@ -1203,9 +1209,10 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
-    covered = out[:, :, 3] > 250
-    bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
-    out[:, :, :3] = bgr[:, :, ::-1]
+    if os.getenv("GT_ATLAS_NEUTRALIZE", "1") != "0":
+        covered = out[:, :, 3] > 250
+        bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
+        out[:, :, :3] = bgr[:, :, ::-1]
     if grade is not None:
         grade(out, k, origin, cell)
     import io
@@ -1254,24 +1261,28 @@ def run(t0, t1, workers):
         for p in (W / "state").glob("*.npy"):
             canvas.tiles[tuple(map(int, p.stem.split("_")))] = np.load(p)
     seen = {(r["cam"], r["n"]) for r in obs}
-    rows = [r for r in schedule(t0, t1) if (r["cam"], r["n"]) not in seen]
+    reexport = os.getenv("GT_ATLAS_REEXPORT") == "1"
+    rows = [] if reexport else [r for r in schedule(t0, t1) if (r["cam"], r["n"]) not in seen]
     print("start", t0, t1, "sources", len(rows), flush=True)
     ts = time.monotonic()
-    with ThreadPoolExecutor(workers) as ex:
-        for j in range(0, len(rows), workers * 2):
-            batch = rows[j : j + workers * 2]
-            for r, chunk in zip(batch, ex.map(coarse, batch)):
-                integrate(canvas, obs, r, chunk)
-            if j % (workers * 24) == 0:
-                print(
-                    "source",
-                    j,
-                    rows[j]["cam"],
-                    len(canvas.tiles),
-                    "elapsed",
-                    round(time.monotonic() - ts),
-                    flush=True,
-                )
+    if reexport:
+        canvas.dirty = set(canvas.tiles)
+    else:
+        with ThreadPoolExecutor(workers) as ex:
+            for j in range(0, len(rows), workers * 2):
+                batch = rows[j : j + workers * 2]
+                for r, chunk in zip(batch, ex.map(coarse, batch)):
+                    integrate(canvas, obs, r, chunk)
+                if j % (workers * 24) == 0:
+                    print(
+                        "source",
+                        j,
+                        rows[j]["cam"],
+                        len(canvas.tiles),
+                        "elapsed",
+                        round(time.monotonic() - ts),
+                        flush=True,
+                    )
     dirty = {
         k
         for i, j in canvas.dirty
@@ -1289,7 +1300,8 @@ def run(t0, t1, workers):
         np.save(W / "state" / f"{i}_{j}.npy", canvas.tiles[i, j])
     dump(W / "observations.json", obs)
     dump(W / "lane-lock-summary.json", lane_lock_summary(obs))
-    phases.append([t0, t1])
+    if [t0, t1] not in phases:
+        phases.append([t0, t1])
     tiles = sorted(manifest.values(), key=lambda e: e["id"])
     dump(
         OUT / "ground.json",

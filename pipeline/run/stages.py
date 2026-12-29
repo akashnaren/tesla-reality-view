@@ -388,6 +388,9 @@ def reconstruct(stage):
         command(
             PY, "-c", "from pipeline.stitch.v2data import schedule; schedule()", env=env
         )
+        # Score the backup camera on the same tile colour main exports. Chroma
+        # is applied on the published atlas after that score.
+        os.environ["GT_ATLAS_NEUTRALIZE"] = "0"
         for a, b in inv["moving"]:
             mod("groundtex.atlas", a, b, "--workers", 3)
         # Rear and repeater paint is scored against the front-owned atlas. If a
@@ -397,6 +400,7 @@ def reconstruct(stage):
             aligned = read("work/run/rig-align.json") if Path("work/run/rig-align.json").exists() else {}
             if not aligned:
                 aligned = read("work/run/rear-align.json") if Path("work/run/rear-align.json").exists() else {}
+            os.environ["GT_ATLAS_NEUTRALIZE"] = "1"
             if aligned.get("applied"):
                 shutil.rmtree("work/run/atlas", ignore_errors=True)
                 shutil.rmtree("work/run/atlas-state", ignore_errors=True)
@@ -405,6 +409,17 @@ def reconstruct(stage):
                 )
                 for a, b in inv["moving"]:
                     mod("groundtex.atlas", a, b, "--workers", 3)
+            else:
+                os.environ["GT_ATLAS_REEXPORT"] = "1"
+                for a, b in inv["moving"]:
+                    mod("groundtex.atlas", a, b, "--workers", 3)
+                os.environ.pop("GT_ATLAS_REEXPORT", None)
+        else:
+            os.environ["GT_ATLAS_NEUTRALIZE"] = "1"
+            os.environ["GT_ATLAS_REEXPORT"] = "1"
+            for a, b in inv["moving"]:
+                mod("groundtex.atlas", a, b, "--workers", 3)
+            os.environ.pop("GT_ATLAS_REEXPORT", None)
         # The upstream verifier checks the real bytes, mesh and alpha before
         # serializing statistics. A lens with zero registered observations has
         # no median. Represent only those undefined report fields as JSON null.
