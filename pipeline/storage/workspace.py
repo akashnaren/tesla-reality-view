@@ -10,6 +10,7 @@ from pipeline.storage.manifest import (
     load_manifest,
     refresh_manifest,
     save_manifest,
+    snapshot_unknown_paths,
 )
 from pipeline.storage.paths import (
     PathEscape,
@@ -89,6 +90,13 @@ def prepare_run(
         raise PathEscape(f"run directory must not be a symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
     contain_run(runs, run_id)
+    preexisting = []
+    if not manifest_exists(path):
+        preexisting = [
+            rel
+            for rel in snapshot_unknown_paths(path)
+            if rel != "runner.lock"
+        ]
     safe_mkdir(path / "logs", path)
     clips = source_clip_paths(footage) if footage else []
     if manifest_exists(path):
@@ -101,6 +109,7 @@ def prepare_run(
     else:
         manifest = empty_manifest(run_id, path, source_clips=clips)
         manifest["status"] = "running"
+        manifest["unknown_paths"] = preexisting
         save_manifest(path, manifest)
     refresh_manifest(path)
     index = read_index(runs)
