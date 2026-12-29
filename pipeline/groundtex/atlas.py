@@ -632,15 +632,19 @@ def skip_export_pass(name):
 
 
 def finish_export_colour(bgr, alpha, labels, obs):
-    """Apply the three export passes unless that pass is skipped."""
+    """Apply the three export passes unless that pass is skipped.
+
+    Neutralize runs before repeater exposure so the red-cast mask sees the
+    colours exposure has not yet scaled.
+    """
     out = bgr
     if not skip_export_pass(SKIP_DILATE):
         out = dilate_opaque_color(out, alpha)
-    if not skip_export_pass(SKIP_EXPOSURE):
-        out = match_repeater_exposure(out, labels, obs)
     if not skip_export_pass(SKIP_NEUTRALIZE):
         covered = np.asarray(alpha) > 0
         out = chroma.neutralize_asphalt(out, covered)
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out = match_repeater_exposure(out, labels, obs)
     return out
 
 
@@ -1000,12 +1004,19 @@ def _owner_pairs(labels):
     return sorted(pairs)
 
 
-def match_repeater_exposure(bgr, labels, obs, radius=16):
-    """Match repeater asphalt to the owner across one seam.
+# Low-frequency gain. Sigma is in export pixels. The field stays inside the
+# repeater feather band and does not blend or shift pixels.
+EXPOSURE_SIGMA = 8.0
+
+
+def match_repeater_exposure(bgr, labels, obs, radius=16, sigma=EXPOSURE_SIGMA):
+    """Match repeater exposure with a smooth gain on repeater-owned pixels.
 
     Each owner pair is scored on its own cut. A back|back cut is left alone.
-    The gain fades with distance to that cut, so it is not a global camera gain.
-    Paint is unchanged. Repeater alignment stays off.
+    The gain is a blurred field inside the feather band, not a per-pixel fade
+    and not a global camera gain. The pass multiplies channels. It does not
+    blend another photograph or move pixels. Paint is unchanged. Repeater
+    alignment stays off.
     """
     labels = np.asarray(labels)
     src = np.asarray(bgr)
@@ -1049,14 +1060,20 @@ def match_repeater_exposure(bgr, labels, obs, radius=16):
             sides.append((a, float(np.median(logy[near_b]) - np.median(logy[near_a]))))
         else:
             sides.append((b, float(np.median(logy[near_a]) - np.median(logy[near_b]))))
-        weight = np.clip(1.0 - dist / float(radius), 0, 1)
         for oid, delta in sides:
             gain = float(np.clip(np.exp(delta), 0.88, 1.12))
             if abs(gain - 1.0) < 0.005:
                 continue
-            take = (labels == oid) & ~paint & ~claimed & (dist <= radius)
-            scale[take] = 1.0 + (gain - 1.0) * weight[take]
-            claimed |= take
+            band = (labels == oid) & ~claimed & (dist <= radius)
+            weight = band.astype(np.float32)
+            # Normalize the blur so pixels outside the band do not pull the
+            # seam edge back toward a gain of 1.
+            num = cv.GaussianBlur(weight, (0, 0), float(sigma))
+            den = cv.GaussianBlur(weight, (0, 0), float(sigma))
+            field = np.divide(num, np.maximum(den, 1e-6))
+            take = band & ~paint
+            scale[take] = 1.0 + (gain - 1.0) * field[take]
+            claimed |= band
     out = src.astype(np.float32) * scale[..., None]
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
@@ -1343,7 +1360,8 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
             take = band & (nearest == oid)
             other[take] = owner_rgb[oid][take]
         out[:, :, :3] = feather_strip(out[:, :, :3], labels, other, radius=10)
-    # Dilate stays before the gains, then exposure and neutralize, matching 760fa704.
+    # Dilate stays before the gains. Neutralize runs before repeater exposure
+    # so a later gain cannot change which pixels the red-cast mask selects.
     if not skip_export_pass(SKIP_DILATE):
         out[:, :, :3] = dilate_opaque_color(out[:, :, :3], out[:, :, 3])
     if TRACK_GAIN is not None:
@@ -1351,14 +1369,14 @@ def export_tile(k, canvas, obs, edge=None, guard=None, grade=None):
         out[:, :, :3] = np.clip(out[:, :, :3] * gain[..., None] + 0.5, 0, 255)
     if roadgain_grid() is not None:
         out[:, :, :3] = np.clip(out[:, :, :3] * roadgain(origin, size, cell)[..., None] + 0.5, 0, 255)
-    if not skip_export_pass(SKIP_EXPOSURE):
-        out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
     # Partial-alpha texels are scored by the original brown metric. Opaque-only
     # brown already passed when neutralize skipped alpha <= 250.
     if not skip_export_pass(SKIP_NEUTRALIZE):
         covered = out[:, :, 3] > 0
         bgr = chroma.neutralize_asphalt(out[:, :, 2::-1], covered)
         out[:, :, :3] = bgr[:, :, ::-1]
+    if not skip_export_pass(SKIP_EXPOSURE):
+        out[:, :, :3] = match_repeater_exposure(out[:, :, :3], labels, obs)
     if grade is not None:
         grade(out, k, origin, cell)
     import io

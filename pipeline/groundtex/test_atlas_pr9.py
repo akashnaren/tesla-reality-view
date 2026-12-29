@@ -547,8 +547,8 @@ class ExportSkipSwitches(unittest.TestCase):
 
     def _direct(self, tile, alpha, labels, obs):
         out = atlas.dilate_opaque_color(tile, alpha)
-        out = atlas.match_repeater_exposure(out, labels, obs)
-        return chroma.neutralize_asphalt(out, alpha > 0)
+        out = chroma.neutralize_asphalt(out, alpha > 0)
+        return atlas.match_repeater_exposure(out, labels, obs)
 
     def test_default_export_matches_the_unskipped_passes(self):
         tile, alpha, labels, obs = self._tile()
@@ -569,6 +569,78 @@ class ExportSkipSwitches(unittest.TestCase):
             with mock.patch.dict(os.environ, {name: "1"}):
                 skipped = atlas.finish_export_colour(tile, alpha, labels, obs)
             self.assertFalse(np.array_equal(skipped, baseline), name)
+
+    def test_skipping_every_export_pass_returns_the_input_tile(self):
+        tile, alpha, labels, obs = self._tile()
+        env = {
+            atlas.SKIP_DILATE: "1",
+            atlas.SKIP_EXPOSURE: "1",
+            atlas.SKIP_NEUTRALIZE: "1",
+        }
+        with mock.patch.dict(os.environ, env):
+            got = atlas.finish_export_colour(tile, alpha, labels, obs)
+        np.testing.assert_array_equal(got, tile)
+        digest = hashlib.sha256(np.ascontiguousarray(got).tobytes()).hexdigest()
+        self.assertEqual(digest, hashlib.sha256(np.ascontiguousarray(tile).tobytes()).hexdigest())
+
+
+class SmoothRepeaterExposure(unittest.TestCase):
+    def _hash(self, image):
+        return hashlib.sha256(np.ascontiguousarray(image).tobytes()).hexdigest()
+
+    def test_smooth_gain_cuts_the_seam_and_does_not_shift_a_ridge(self):
+        bgr = np.full((32, 40, 3), 46, np.uint8)
+        bgr[:, 20:] = 62
+        bgr[14:17, :] = 220
+        labels = np.ones((32, 40), np.int32)
+        labels[:, 20:] = 2
+        obs = [dict(cam="front"), dict(cam="right_repeater")]
+        before = abs(float(np.median(bgr[4, 16])) - float(np.median(bgr[4, 24])))
+        after = atlas.match_repeater_exposure(bgr, labels, obs)
+        seam = abs(float(np.median(after[4, 16])) - float(np.median(after[4, 24])))
+        self.assertLess(seam, before - 4)
+        np.testing.assert_array_equal(after[15], bgr[15])
+        np.testing.assert_array_equal(after[:, :20], bgr[:, :20])
+        front_back = atlas.match_repeater_exposure(
+            bgr, labels, [dict(cam="front"), dict(cam="back")]
+        )
+        np.testing.assert_array_equal(front_back, bgr)
+
+        # A wandering cut makes a linear fade change along the road. The
+        # blurred field stays smooth, and a bright ridge keeps its column.
+        h, w = 96, 64
+        strip = np.full((h, w, 3), 48, np.uint8)
+        owner = np.ones((h, w), np.int32)
+        for y in range(h):
+            cut = 28 + (4 if (y // 5) % 2 else 0)
+            owner[y, cut:] = 2
+            strip[y, cut:] = 66
+            strip[y, 40:44] = 210
+        gained = atlas.match_repeater_exposure(
+            strip, owner, [dict(cam="back"), dict(cam="right_repeater")]
+        )
+        ratio = gained[:, 36, 0].astype(np.float32) / strip[:, 36, 0].astype(np.float32)
+        self.assertLess(float(np.max(np.abs(np.diff(ratio)))), 0.02)
+        self.assertNotEqual(self._hash(gained), self._hash(strip))
+        base_col = int(np.argmax(strip[10, :, 0]))
+        gained_col = int(np.argmax(gained[10, :, 0]))
+        self.assertEqual(gained_col, base_col)
+
+    def test_neutralize_before_exposure_keeps_the_red_cast_mask(self):
+        bgr = np.full((48, 64, 3), (40, 42, 44), np.uint8)
+        bgr[:, 32:] = (28, 32, 62)
+        labels = np.ones((48, 64), np.int32)
+        labels[:, 32:] = 2
+        obs = [dict(cam="back"), dict(cam="right_repeater")]
+        before = chroma.red_cast_mask(bgr)
+        cleaned = chroma.neutralize_asphalt(bgr)
+        exposed = atlas.match_repeater_exposure(cleaned, labels, obs)
+        # Exposure scales every channel together, so a pixel neutralize already
+        # cleared stays cleared. The mask is read on the pre-gain colours.
+        self.assertGreater(int(before.sum()), 20)
+        self.assertEqual(int(chroma.red_cast_mask(cleaned).sum()), 0)
+        self.assertEqual(int(chroma.red_cast_mask(exposed).sum()), 0)
+
 
 class BaselineCompare(unittest.TestCase):
     def test_delta_subtracts_the_same_machine_summary(self):
