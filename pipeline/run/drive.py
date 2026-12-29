@@ -37,6 +37,10 @@ HOME = Path(os.getenv("RS_INSTALL", HERE.parents[1])).resolve()
 if str(HOME) not in sys.path:
     sys.path.insert(0, str(HOME))
 from pipeline.common.render_target import require_render_host
+from pipeline.storage.config import cache_home, load_config as load_storage_config
+from pipeline.storage.disk import DiskPressureStop
+from pipeline.storage.manifest import refresh_manifest
+from pipeline.storage.workspace import locate_run, mark_failed, prepare_run
 PREVIEW = [
     "inventory",
     "ingest",
@@ -456,9 +460,15 @@ def run(a):
         require_render_host(cli_override=getattr(a, "allow_non_mac_render", False))
         if getattr(a, "allow_non_mac_render", False):
             os.environ["RS_ALLOW_NON_MAC_RENDER"] = "1"
-    base = HOME / "work/drives" / a.name
-    p = base / "manifest.json"
+    storage_cfg = load_storage_config()
+    try:
+        base = locate_run(a.name, config=storage_cfg, legacy_home=HOME)
+    except FileNotFoundError:
+        base = None
     if a.action == "status":
+        if base is None:
+            raise FileNotFoundError(f"no run workspace for {a.name}")
+        p = base / "manifest.json"
         m = read(p)
         print(f"{a.name}: {m['workspace']}")
         for k, v in m["stages"].items():
@@ -483,6 +493,26 @@ def run(a):
             print(m["viewer"])
         return
     src = Path(a.footage).expanduser().resolve(strict=True)
+    if getattr(a, "allow_non_mac_render", False) and not os.getenv(
+        storage_cfg["work_root_env"]
+    ):
+        raise ValueError(
+            "unit-test renders must set RS_WORK_ROOT to a temporary directory"
+        )
+    py = HOME / ".venv/bin/python"
+    if not py.exists():
+        raise ValueError(f"Studio installation not found: {py}")
+    try:
+        prepared = prepare_run(a.name, footage=src, config=storage_cfg)
+    except DiskPressureStop as exc:
+        raise ValueError(f"disk pressure hard stop: {exc}") from exc
+    if prepared["disk"]["level"] == "warn":
+        print(
+            "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
+            flush=True,
+        )
+    base = prepared["path"]
+    p = base / "manifest.json"
     params = dict(footage=str(src), window=a.window, name=a.name)
     raw = digest(
         [
@@ -493,18 +523,23 @@ def run(a):
     clock_path = src / "window-clock.json"
     if clock_path.is_file():
         raw = digest([raw, content_signature(clock_path)])
-    base.mkdir(parents=True, exist_ok=True)
     from clips import selection
 
     clip_select = selection(a.clip)
     stages = PREVIEW + (FULL if a.quality == "full" else [])
-    py = HOME / ".venv/bin/python"
-    if not py.exists():
-        raise ValueError(f"Studio installation not found: {py}")
     for k in [a.start, a.only]:
         if k and k not in stages:
             raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
     who = identity()
+    try:
+        _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who)
+    except BaseException:
+        mark_failed(base)
+        refresh_manifest(base)
+        raise
+
+
+def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
     with lock(base / "runner.lock", False, who, drive=a.name) as runner_lease:
         m = read(p) if p.exists() else {}
         fingerprint = digest([params, raw])
@@ -688,7 +723,7 @@ def run(a):
                 # expensive stages (including CPU Ceres) share the installation lock.
                 lease = (
                     lock(
-                        HOME / "work/locks/reconstruction.lock",
+                        cache_home() / "locks" / "reconstruction.lock",
                         True,
                         who,
                         drive=a.name,
@@ -806,12 +841,14 @@ def run(a):
                     duration_s=round(time.monotonic() - start, 3) if start else 0,
                 )
                 dump(p, m)
+                refresh_manifest(base)
             if a.only == k:
                 break
         if a.quality == "full" and a.only not in PREVIEW:
             from progressive import advance
 
             advance(base, root, env, m, p, runner_lease, a, clip_select)
+        refresh_manifest(base)
         if m.get("viewer"):
             print(m["viewer"])
 

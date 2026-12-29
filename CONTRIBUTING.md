@@ -2,7 +2,7 @@
 
 Render on your Mac. Rebuild a drive on the Mac mini. Off that machine the runner exits unless a unit test passes `--allow-non-mac-render`. CI and cloud checkouts run `python -m pipeline.run.unit_tests` on synthetic fixtures only.
 
-The finished render goes to Google Drive. Later PRs put render working files under `~/Library/Caches/tesla-reality-view/runs/<run_id>/` and dispose of them from that root only. This change deletes nothing. Source TeslaCam clips are never deleted. Do not commit render artifacts.
+The finished render goes to Google Drive. Render working files live under `~/Library/Caches/tesla-reality-view/runs/<run_id>/` with a temp-file manifest. Disposal stays inside that root. This workspace change deletes nothing. Source TeslaCam clips are never deleted. Do not commit render artifacts.
 
 The most useful thing you can send is a result from a different car. Open an issue with the model, year and
 hardware (HW3, HW4), the firmware, how many seconds you ran, which stages finished, the manifest from

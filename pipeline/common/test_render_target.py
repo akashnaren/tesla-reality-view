@@ -19,6 +19,7 @@ class RenderTarget(unittest.TestCase):
             "~/Library/Caches/tesla-reality-view/runs/<run_id>/",
         )
         self.assertIn("deletes nothing", cfg["disposal"])
+        self.assertIn("cache work root", cfg["work_root_status"])
 
     def test_apple_silicon_mac_is_allowed(self):
         self.assertTrue(
