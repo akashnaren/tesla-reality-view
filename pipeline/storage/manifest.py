@@ -215,41 +215,91 @@ def record_written(file_path):
     return None
 
 
-def record_stage_outputs(run_path, work_path, declared):
-    """Record the declared outputs of one stage writer. Do not scan other folders."""
-    run_path = Path(run_path)
+def _declared_files(work_path, declared):
     work_path = Path(work_path)
-    if not (run_path / MANIFEST_NAME).is_file():
-        return None
-    manifest = load_manifest(run_path)
+    found = []
     for relative in declared:
         target = work_path / relative
         if target.is_symlink() or not target.exists():
             continue
         if target.is_file():
-            candidates = [target]
-        elif target.is_dir():
-            candidates = []
-            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
-                current = Path(dirpath)
-                dirnames[:] = [
-                    name for name in dirnames if not (current / name).is_symlink()
-                ]
-                for name in filenames:
-                    child = current / name
-                    if child.is_symlink() and not is_under(child, run_path):
-                        continue
-                    candidates.append(child)
-        else:
+            found.append(target)
             continue
-        for child in candidates:
-            try:
-                contain_path(child, run_path, allow_leaf_symlink=True)
-            except PathEscape:
-                continue
-            if child.name == MANIFEST_NAME:
-                continue
-            manifest = record_file(run_path, child, manifest=manifest)
+        if not target.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = [
+                name for name in dirnames if not (current / name).is_symlink()
+            ]
+            for name in filenames:
+                child = current / name
+                if child.is_symlink():
+                    continue
+                if child.is_file():
+                    found.append(child)
+    return found
+
+
+def snapshot_declared_outputs(work_path, declared):
+    """Hashes of declared files after begin and before the stage writes."""
+    work_path = Path(work_path)
+    snap = {}
+    for path in _declared_files(work_path, declared):
+        snap[str(path.relative_to(work_path))] = _file_digest(path)
+    return snap
+
+
+def _source_was_pipeline(manifest, run_path, source_root, relative, digest):
+    if source_root is None or digest is None:
+        return False
+    source = Path(source_root) / relative
+    if source.is_symlink() or not source.is_file():
+        return False
+    if _file_digest(source) != digest:
+        return False
+    try:
+        rel = str(source.resolve().relative_to(Path(run_path).resolve()))
+    except ValueError:
+        return False
+    for entry in manifest.get("files", []):
+        if entry.get("path") == rel and entry.get("origin") == "pipeline":
+            return recorded_file_matches(source, entry)
+    return False
+
+
+def record_stage_outputs(
+    run_path, work_path, declared, before=None, source_root=None, failed=False
+):
+    """Record files this stage wrote. Copied or untouched files stay unknown.
+
+    A successful stage may keep pipeline ownership on a copy only when the
+    source was already recorded as pipeline-owned and the bytes still match.
+    A failed stage records only files that are new or changed since begin.
+    """
+    run_path = Path(run_path)
+    work_path = Path(work_path)
+    if before is None or not (run_path / MANIFEST_NAME).is_file():
+        return None
+    manifest = load_manifest(run_path)
+    for child in _declared_files(work_path, declared):
+        try:
+            contain_path(child, run_path, allow_leaf_symlink=True)
+        except PathEscape:
+            continue
+        if child.name == MANIFEST_NAME:
+            continue
+        relative = str(child.relative_to(work_path))
+        digest = _file_digest(child)
+        wrote = relative not in before or before.get(relative) != digest
+        copied_owned = (
+            not failed
+            and not wrote
+            and _source_was_pipeline(manifest, run_path, source_root, relative, digest)
+        )
+        if not wrote and not copied_owned:
+            continue
+        manifest = record_file(run_path, child, manifest=manifest)
     return save_manifest(run_path, manifest)
 
 

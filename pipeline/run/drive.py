@@ -39,7 +39,11 @@ if str(HOME) not in sys.path:
 from pipeline.common.render_target import require_render_host
 from pipeline.storage.config import cache_home, load_config as load_storage_config
 from pipeline.storage.disk import DiskPressureStop
-from pipeline.storage.manifest import record_stage_outputs, refresh_manifest
+from pipeline.storage.manifest import (
+    record_stage_outputs,
+    refresh_manifest,
+    snapshot_declared_outputs,
+)
 from pipeline.storage.cleanup import prune_expired_failed_scratch
 from pipeline.storage.paths import (
     contain_run,
@@ -777,6 +781,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
                     rec[later]["status"] = "stale"
             start = None
             work = None
+            before = None
             try:
                 # inventory and sparse sequential clip decoding use no GPU. All other
                 # expensive stages (including CPU Ceres) share the installation lock.
@@ -818,6 +823,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
                             time.sleep(20)
                     start = time.monotonic()
                     work = begin(root, k, exclusions(root, k))
+                    before = snapshot_declared_outputs(work, ART[k])
                     r.update(
                         status="running", start=stamp(), detail="", generation=str(work)
                     )
@@ -903,8 +909,15 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runn
                 )
                 dump(p, m)
                 if (base / "run-manifest.json").is_file():
-                    if work is not None:
-                        record_stage_outputs(base, work, ART[k])
+                    if work is not None and before is not None:
+                        record_stage_outputs(
+                            base,
+                            work,
+                            ART[k],
+                            before=before,
+                            source_root=root,
+                            failed=r.get("status") == "failed",
+                        )
                     refresh_manifest(base)
             if a.only == k:
                 break

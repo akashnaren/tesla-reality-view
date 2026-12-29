@@ -27,6 +27,7 @@ from pipeline.storage.manifest import (
     record_stage_outputs,
     refresh_manifest,
     save_manifest,
+    snapshot_declared_outputs,
 )
 from pipeline.storage.paths import PathEscape, safe_write_bytes
 from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
@@ -64,13 +65,13 @@ class CleanupSafety(unittest.TestCase):
         self.frame = self.run / "frames" / "0001.png"
         self.frame.parent.mkdir()
         self.frame.write_bytes(b"frame")
-        save_manifest(self.run, record_file(self.run, self.frame))
         refresh_manifest(self.run)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_dry_run_default_does_not_delete(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         mark_encoded(self.run)
         refresh_manifest(self.run)
         result = cleanup(runs_root=self.root, apply=False)
@@ -80,6 +81,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(any(item["path"] == "frames/0001.png" for item in actions))
 
     def test_apply_deletes_scratch_after_clean_encode(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         mark_encoded(self.run)
         refresh_manifest(self.run)
         result = cleanup(runs_root=self.root, apply=True)
@@ -89,6 +91,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue((self.run / "run-manifest.json").is_file())
 
     def test_failed_scratch_kept_until_24h(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         mark_failed(self.run)
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True)
@@ -113,6 +116,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(self.clip.is_file())
 
     def test_symlink_to_outside_file_unlinks_link_only(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         outside = Path(self.tmp.name) / "outside.bin"
         outside.write_bytes(b"keep-me")
         link = self.run / "frames" / "escape.png"
@@ -146,6 +150,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(any(item["path"] == "../outside.bin" for item in refused))
 
     def test_partial_failure_keeps_going_and_reports(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         other = self.run / "frames" / "0002.png"
         other.write_bytes(b"frame2")
         save_manifest(self.run, record_file(self.run, other))
@@ -442,6 +447,7 @@ class CleanupSafety(unittest.TestCase):
         return pose, road, atlas_hash, frames, tile
 
     def test_stage_hashes_and_align_inputs_survive_clean_encode(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         from pipeline.storage.config import load_config
         from pipeline.storage.manifest import classify_kind
 
@@ -462,6 +468,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(self.clip.is_file())
 
     def test_align_inputs_kept_72h_then_deleted_hashes_kept_30_days(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         pose, road, atlas_hash, frames, tile = self._write_retained()
         mark_encoded(self.run)
         refresh_manifest(self.run)
@@ -486,6 +493,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue((self.run / "run-manifest.json").is_file())
 
     def test_failed_run_keeps_align_inputs_past_scratch_ttl(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         pose, _road, _atlas, frames, tile = self._write_retained()
         mark_failed(self.run)
         old = time.time() - 25 * 3600
@@ -498,6 +506,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(tile.is_file())
 
     def test_generation_stage_hashes_and_align_inputs_use_retained_ttls(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         prefix = ".generations/fp-atlas"
         pose, _road, _atlas, frames, tile = self._write_retained(prefix)
         other = self.run / prefix / "work" / "run" / "atlas" / "tile.png"
@@ -521,6 +530,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(other.is_file())
 
     def test_warn_prune_keeps_fresh_hashes_and_align_inputs(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         pose, _road, _atlas, frames, tile = self._write_retained()
         mark_failed(self.run)
         old = time.time() - 25 * 3600
@@ -545,6 +555,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertTrue(self.clip.is_file())
 
     def test_apply_leaves_unknown_secret_manifest_and_backups(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         kept = {
             "notes.txt": b"unknown-notes",
             ".env": b"secret-env",
@@ -566,6 +577,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertFalse(self.frame.exists())
 
     def test_unknown_secret_and_manifest_backup_are_kept(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
             (self.run / name).write_bytes(b"keep")
         mark_encoded(self.run)
@@ -576,6 +588,7 @@ class CleanupSafety(unittest.TestCase):
         self.assertFalse(self.frame.exists())
 
     def test_released_lock_does_not_block_cleanup(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         with lock(self.run / "runner.lock", False, {"pid": os.getpid()}, drive="demo"):
             pass
         mark_encoded(self.run)
@@ -636,6 +649,7 @@ class CleanupSafety(unittest.TestCase):
             self.assertEqual(path.read_bytes(), payload)
 
     def test_file_written_while_running_survives_cleanup(self):
+        save_manifest(self.run, record_file(self.run, self.frame))
         notes = self.run / "frames" / "notes.txt"
         photo = self.run / "frames" / "user.png"
         notes.write_bytes(b"late notes")
@@ -727,8 +741,11 @@ class CleanupSafety(unittest.TestCase):
         written = self.run / "frames" / "written.png"
         safe_write_bytes(written, b"pipeline-frame", self.run)
         declared = self.run / "frames" / "declared.png"
+        before = snapshot_declared_outputs(self.run, ["frames/declared.png"])
         declared.write_bytes(b"declared-frame")
-        record_stage_outputs(self.run, self.run, ["frames/declared.png"])
+        record_stage_outputs(
+            self.run, self.run, ["frames/declared.png"], before=before, failed=False
+        )
         notes = self.run / "frames" / "notes.txt"
         notes.write_bytes(b"late notes")
         mark_encoded(self.run)
@@ -740,6 +757,122 @@ class CleanupSafety(unittest.TestCase):
         manifest = load_manifest(self.run)
         origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
         self.assertEqual(origins["frames/notes.txt"], "unknown")
+
+    def test_copied_user_align_input_and_stage_hash_stay_unknown(self):
+        source = self.run / "live"
+        work = self.run / ".generations" / "atlas-next"
+        align = source / "work" / "run" / "align-inputs" / "user-align.txt"
+        atlas = source / "work" / "run" / "stage-hashes" / "atlas.json"
+        align.parent.mkdir(parents=True)
+        atlas.parent.mkdir(parents=True)
+        align.write_bytes(b"user align")
+        atlas.write_bytes(b"user atlas")
+        copied_align = work / "work" / "run" / "align-inputs" / "user-align.txt"
+        copied_atlas = work / "work" / "run" / "stage-hashes" / "atlas.json"
+        copied_align.parent.mkdir(parents=True)
+        copied_atlas.parent.mkdir(parents=True)
+        copied_align.write_bytes(align.read_bytes())
+        copied_atlas.write_bytes(atlas.read_bytes())
+        declared = ["work/run/align-inputs", "work/run/stage-hashes/atlas.json"]
+        before = snapshot_declared_outputs(work, declared)
+        record_stage_outputs(
+            self.run,
+            work,
+            declared,
+            before=before,
+            source_root=source,
+            failed=False,
+        )
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(
+            origins[".generations/atlas-next/work/run/align-inputs/user-align.txt"],
+            "unknown",
+        )
+        self.assertEqual(
+            origins[".generations/atlas-next/work/run/stage-hashes/atlas.json"],
+            "unknown",
+        )
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        old = time.time() - 31 * 24 * 3600
+        os.utime(copied_align, (old, old))
+        os.utime(copied_atlas, (old, old))
+        cleanup(runs_root=self.root, apply=True, now=time.time())
+        self.assertEqual(copied_align.read_bytes(), b"user align")
+        self.assertEqual(copied_atlas.read_bytes(), b"user atlas")
+
+    def test_declared_directory_does_not_adopt_a_preexisting_file(self):
+        atlas = self.run / "work" / "run" / "atlas"
+        atlas.mkdir(parents=True)
+        notes = atlas / "notes.txt"
+        notes.write_bytes(b"user notes")
+        before = snapshot_declared_outputs(self.run, ["work/run/atlas"])
+        record_stage_outputs(
+            self.run, self.run, ["work/run/atlas"], before=before, failed=False
+        )
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertNotEqual(origins.get("work/run/atlas/notes.txt"), "pipeline")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(notes.read_bytes(), b"user notes")
+
+    def test_failed_stage_does_not_record_an_untouched_copy(self):
+        source = self.run / "live"
+        work = self.run / ".generations" / "atlas-failed"
+        owned = source / "work" / "run" / "stage-hashes" / "atlas.json"
+        owned.parent.mkdir(parents=True)
+        owned.write_bytes(b"pipeline atlas")
+        save_manifest(self.run, record_file(self.run, owned))
+        copied = work / "work" / "run" / "stage-hashes" / "atlas.json"
+        copied.parent.mkdir(parents=True)
+        copied.write_bytes(owned.read_bytes())
+        declared = ["work/run/stage-hashes/atlas.json"]
+        before = snapshot_declared_outputs(work, declared)
+        record_stage_outputs(
+            self.run,
+            work,
+            declared,
+            before=before,
+            source_root=source,
+            failed=True,
+        )
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertNotEqual(
+            origins.get(".generations/atlas-failed/work/run/stage-hashes/atlas.json"),
+            "pipeline",
+        )
+        self.assertEqual(copied.read_bytes(), b"pipeline atlas")
+
+    def test_successful_copy_keeps_pipeline_ownership_of_recorded_source(self):
+        source = self.run / "live"
+        work = self.run / ".generations" / "atlas-owned"
+        owned = source / "frames" / "owned.png"
+        owned.parent.mkdir(parents=True)
+        owned.write_bytes(b"pipeline-frame")
+        save_manifest(self.run, record_file(self.run, owned))
+        copied = work / "frames" / "owned.png"
+        copied.parent.mkdir(parents=True)
+        copied.write_bytes(owned.read_bytes())
+        before = snapshot_declared_outputs(work, ["frames"])
+        record_stage_outputs(
+            self.run,
+            work,
+            ["frames"],
+            before=before,
+            source_root=source,
+            failed=False,
+        )
+        refresh_manifest(self.run)
+        manifest = load_manifest(self.run)
+        origins = {entry["path"]: entry.get("origin") for entry in manifest["files"]}
+        self.assertEqual(origins[".generations/atlas-owned/frames/owned.png"], "pipeline")
 
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()
