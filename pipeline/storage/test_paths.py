@@ -11,9 +11,11 @@ from pipeline.storage.paths import (
     authorize_runs_root,
     contain_path,
     contain_run,
+    exclusive_replace_bytes,
     is_protected,
     refuse_bot_box_root,
     run_dir,
+    unlink_contained,
     validate_run_id,
 )
 
@@ -97,6 +99,30 @@ class PathGuards(unittest.TestCase):
         linked.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(PathEscape):
             contain_run(self.root, "linked")
+
+    def test_exclusive_replace_does_not_write_through_hard_link(self):
+        outside = Path(self.tmp.name) / "precious.bin"
+        outside.write_bytes(b"precious-user-bytes")
+        dest = self.run / "export.bin"
+        os.link(outside, dest)
+        exclusive_replace_bytes(dest, b"new-bytes", self.run)
+        self.assertEqual(outside.read_bytes(), b"precious-user-bytes")
+        self.assertEqual(dest.read_bytes(), b"new-bytes")
+        self.assertEqual(dest.stat().st_nlink, 1)
+
+    def test_unlink_contained_refuses_swapped_directory_symlink(self):
+        frames = self.run / "frames"
+        frames.mkdir()
+        (frames / "0001.png").write_bytes(b"frame")
+        outside = Path(self.tmp.name) / "outside-frames"
+        outside.mkdir()
+        victim = outside / "0001.png"
+        victim.write_bytes(b"outside-frame")
+        frames.rename(self.run / "frames-real")
+        frames.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(PathEscape):
+            unlink_contained(frames / "0001.png", self.run)
+        self.assertEqual(victim.read_bytes(), b"outside-frame")
 
     def test_non_default_work_root_requires_storage_test_flag(self):
         with self.assertRaises(PathEscape):

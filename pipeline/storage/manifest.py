@@ -5,7 +5,12 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pipeline.storage.paths import PathEscape, contain_path, is_under
+from pipeline.storage.paths import (
+    PathEscape,
+    contain_path,
+    exclusive_replace_bytes,
+    is_under,
+)
 
 MANIFEST_NAME = "run-manifest.json"
 SKIP_DIR_NAMES = {".generations"}
@@ -38,19 +43,23 @@ def empty_manifest(run_id, run_path, source_clips=None):
 
 def load_manifest(run_path):
     path = manifest_path(run_path)
+    if path.is_symlink():
+        raise PathEscape(f"run manifest must not be a symlink: {path}")
     if not path.is_file():
         raise FileNotFoundError(path)
     return json.loads(path.read_text())
 
 
 def save_manifest(run_path, manifest):
+    run_path = Path(run_path)
     path = manifest_path(run_path)
+    if path.is_symlink():
+        raise PathEscape(f"run manifest must not be a symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     manifest = dict(manifest)
     manifest["updated"] = stamp()
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, indent=1, allow_nan=False) + "\n")
-    os.replace(tmp, path)
+    payload = (json.dumps(manifest, indent=1, allow_nan=False) + "\n").encode()
+    exclusive_replace_bytes(path, payload, run_path)
     return manifest
 
 

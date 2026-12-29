@@ -6,9 +6,15 @@ import unittest
 from pathlib import Path
 
 from pipeline.storage.disk import DiskPressureStop, source_bytes
-from pipeline.storage.manifest import load_manifest, refresh_manifest
+from pipeline.storage.manifest import load_manifest, refresh_manifest, save_manifest
 from pipeline.storage.paths import PathEscape
-from pipeline.storage.workspace import locate_run, prepare_run, resume_base
+from pipeline.storage.workspace import (
+    locate_run,
+    mark_encoded,
+    prepare_run,
+    resume_base,
+    should_mark_encoded,
+)
 
 GB = 1024 ** 3
 
@@ -197,6 +203,55 @@ class Workspace(unittest.TestCase):
         self.assertEqual(classify_kind("export/final.mp4"), "final")
         self.assertEqual(classify_kind("clips/front.mp4"), "scratch")
         self.assertEqual(classify_kind("releases/preview-1/map.json"), "published")
+
+    def test_r2_only_runs_do_not_mark_encoded(self):
+        self.assertFalse(should_mark_encoded("inventory"))
+        self.assertTrue(should_mark_encoded(None))
+        result = prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        mark_encoded(result["path"], only="inventory")
+        manifest = load_manifest(result["path"])
+        self.assertEqual(manifest["status"], "running")
+        self.assertFalse(manifest.get("real_render"))
+
+    def test_hard_linked_manifest_write_does_not_clobber_outside_file(self):
+        result = prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        outside = Path(self.tmp.name) / "outside-manifest.json"
+        outside.write_bytes(b'{"keep": true}\n')
+        manifest_path = result["path"] / "run-manifest.json"
+        manifest_path.unlink()
+        os.link(outside, manifest_path)
+        save_manifest(result["path"], {"run_id": "demo", "status": "running", "files": []})
+        self.assertEqual(outside.read_bytes(), b'{"keep": true}\n')
+        self.assertEqual(load_manifest(result["path"])["run_id"], "demo")
+
+    def test_symlink_manifest_is_refused(self):
+        result = prepare_run(
+            "demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )
+        outside = Path(self.tmp.name) / "forged-manifest.json"
+        outside.write_text('{"run_id":"demo","status":"encoded","files":[]}\n')
+        manifest_path = result["path"] / "run-manifest.json"
+        manifest_path.unlink()
+        manifest_path.symlink_to(outside)
+        with self.assertRaises(PathEscape):
+            load_manifest(result["path"])
+        self.assertEqual(outside.read_text(), '{"run_id":"demo","status":"encoded","files":[]}\n')
 
     def test_l2_source_scan_does_not_follow_dir_symlink(self):
         outside = Path(self.tmp.name) / "outside-clips"

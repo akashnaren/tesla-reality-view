@@ -2,6 +2,7 @@
 
 import os
 import re
+import secrets
 from pathlib import Path
 
 from pipeline.storage.config import expand_user_path, load_config, work_root
@@ -197,6 +198,80 @@ def same_file(a, b):
             return Path(a).resolve() == Path(b).resolve()
         except OSError:
             return os.path.normpath(str(a)) == os.path.normpath(str(b))
+
+
+def _open_dir_nofollow(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    return os.open(str(path), flags)
+
+
+def exclusive_replace_bytes(dest, data, root):
+    """Write a new inode in the checked directory, then replace the dest name.
+
+    Never opens an existing destination inode, so a hard link or a swapped
+    symlink cannot redirect the write.
+    """
+    dest = Path(dest)
+    root = Path(root)
+    contain_path(dest.parent, root)
+    refuse_symlink(dest.parent, "destination directory")
+    if dest.exists() and dest.is_dir() and not dest.is_symlink():
+        raise PathEscape(f"refusing to replace a directory: {dest}")
+    tmp_name = f".{dest.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    tmp = dest.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    contain_path(dest.parent, root)
+    refuse_symlink(dest.parent, "destination directory")
+    os.replace(str(tmp), str(dest))
+    return dest
+
+
+def exclusive_replace_copy(src, dest, root):
+    src = Path(src)
+    if src.is_symlink() or not src.is_file():
+        raise PathEscape(f"copy source must be a real file: {src}")
+    return exclusive_replace_bytes(dest, src.read_bytes(), root)
+
+
+def unlink_contained(path, root, *, allow_leaf_symlink=True):
+    """Unlink one name after opening every parent with O_NOFOLLOW."""
+    path = Path(path)
+    root = Path(root)
+    contain_path(path, root, allow_leaf_symlink=allow_leaf_symlink)
+    root_abs = abspath(root)
+    path_abs = abspath(path)
+    rel = path_abs.relative_to(root_abs)
+    parts = rel.parts
+    if not parts:
+        raise PathEscape(f"refusing to unlink the work root: {path}")
+    dir_fd = _open_dir_nofollow(root_abs)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = next_fd
+        os.unlink(parts[-1], dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def iter_files_nofollow(root, suffix=None):

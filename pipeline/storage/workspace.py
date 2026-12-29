@@ -16,6 +16,7 @@ from pipeline.storage.paths import (
     authorize_runs_root,
     contain_run,
     default_runs_root,
+    exclusive_replace_bytes,
     iter_files_nofollow,
     validate_run_id,
 )
@@ -38,7 +39,8 @@ def read_index(root):
 def write_index(root, index):
     path = index_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(index, indent=1) + "\n")
+    payload = (json.dumps(index, indent=1) + "\n").encode()
+    exclusive_replace_bytes(path, payload, root)
 
 
 def source_clip_paths(footage):
@@ -195,7 +197,14 @@ def mark_failed(run_path):
     return save_manifest(run_path, manifest)
 
 
-def mark_encoded(run_path):
+def should_mark_encoded(only=None):
+    """A --only stage is a partial run and must not count as a finished encode."""
+    return not only
+
+
+def mark_encoded(run_path, only=None):
+    if not should_mark_encoded(only):
+        return None
     if not manifest_exists(run_path):
         return None
     manifest = load_manifest(run_path)

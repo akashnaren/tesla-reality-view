@@ -862,7 +862,7 @@ def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who):
             from progressive import advance
 
             advance(base, root, env, m, p, runner_lease, a, clip_select)
-        mark_encoded(base)
+        mark_encoded(base, only=a.only)
         if (base / "run-manifest.json").is_file():
             refresh_manifest(base)
         if m.get("viewer"):
