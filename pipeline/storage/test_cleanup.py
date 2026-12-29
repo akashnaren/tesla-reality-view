@@ -582,6 +582,31 @@ class CleanupSafety(unittest.TestCase):
         cleanup(runs_root=self.root, apply=True)
         self.assertEqual(self.frame.read_bytes(), b"user replacement")
 
+    def _replace_recorded_frame(self):
+        frame = self.run / "frames" / "frame.png"
+        frame.write_bytes(b"generated")
+        mark_encoded(self.run)
+        refresh_manifest(self.run)
+        frame.unlink()
+        frame.write_bytes(b"user replacement")
+        return frame
+
+    def test_second_cleanup_keeps_a_replaced_frame(self):
+        frame = self._replace_recorded_frame()
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(frame.read_bytes(), b"user replacement")
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(frame.read_bytes(), b"user replacement")
+
+    def test_drive_refresh_then_cleanup_keeps_a_replaced_frame(self):
+        frame = self._replace_recorded_frame()
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(frame.read_bytes(), b"user replacement")
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True)
+        self.assertEqual(frame.read_bytes(), b"user replacement")
+
     def test_unverified_proof_does_not_delete_final(self):
         local = self._prove()
         from pipeline.storage.config import load_config
