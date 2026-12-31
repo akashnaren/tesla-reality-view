@@ -32,8 +32,6 @@ There are 6 cameras: front, back, left pillar, right pillar, left repeater, righ
 
 ## Results
 
-Two separate daytime drives:
-
 - [HW3 full video](https://drive.google.com/file/d/1wrJrFX9TF9QJ_LQ5OA2uNby5U-PCA5k6/view) 
 - [HW4 full video](https://drive.google.com/file/d/1bUQ0fuMbEUmO9TkYo1sT9xeVeZQVzrxu/view) 
 ## Run
