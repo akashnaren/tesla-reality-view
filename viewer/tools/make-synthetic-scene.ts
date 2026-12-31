@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Writes a synthetic Reality Splat scene that follows the viewer scene contract in PLAN.md:
+// Writes a synthetic Reality Splat scene that follows the viewer scene contract:
 //   scenes/synth/drive.json   copy of the real drive
 //   scenes/synth/rig.json     copy of the real rig (scenes/dev/rig.json), also used for the visibility model
 //   scenes/synth/map.json     {t_end, tiles: [{id, kind, file, count, bbox, t_min, t_max}], sky}

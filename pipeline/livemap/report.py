@@ -465,7 +465,6 @@ def write():
             )
         ]
     out = RS / "pipeline/livemap"
-    (out / "REPORT.md").write_text(chr(10).join(summary) + chr(10))
     (out / "measurements.json").write_text(
         json.dumps(
             dict(

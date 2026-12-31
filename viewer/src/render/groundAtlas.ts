@@ -1,4 +1,4 @@
-// Ground texture atlas (pipeline/groundtex/FORMAT.md, "reality-ground" v1): the road surface as a sharp texture
+// Ground texture atlas ("reality-ground" v1): the road surface as a sharp texture
 // (1-2 cm per texel) on a height-grid mesh, 10.24 m tiles streamed around the focus. Drawn before the splats: an
 // opaque pass writes depth where the atlas is opaque (alpha >= 0.98), a blended pass adds its soft edges. Splats
 // standing on it (kerbs, grass relief, objects, movers) depth-test against it; ground-layer splats give way where it

@@ -1,4 +1,4 @@
-// Moving objects from objects.json (PLAN.md): one rigid splat model per tracked object in its own frame
+// Moving objects from objects.json: one rigid splat model per tracked object in its own frame
 // (x forward, y left, z up, origin on the ground under the box centre), moved every frame along its smoothed
 // track. The model's splats carry the usual seven drive times, so it fills in like a photo scan as it is
 // observed; an optional predicted_file (never-observed parts) is drawn softer. Same time shader as the map.

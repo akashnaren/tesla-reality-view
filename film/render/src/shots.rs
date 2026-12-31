@@ -1,5 +1,5 @@
 //! The running order. Times are seconds from each shot's cut; thread values are minutes after 15:45
-//! (the first commit); every number on screen is in film/notes/facts.md with its source.
+//! (the first commit); every number on screen is a project measurement.
 use crate::Shot;
 use crate::draw::*;
 use crate::kinds::{Kind, Panel, Step, TitleLine};
@@ -99,7 +99,7 @@ fn evolution() -> Option<Shot> {
         .lab(with(chap("10", "EVOLUTION · 110–122 S"), labels)).sfx(sfx))
 }
 
-/// the drive runner's stages in order (pipeline/run/README.md, stage inventory)
+/// the drive runner's stages in order
 const STAGES: [&str; 14] = ["INGEST", "MOTION", "RIG CHECK", "POSES", "GROUND", "APPEARANCE", "ATLAS", "MASKS", "MOVERS",
     "DEPTH", "TEACHER", "OPTIMISER", "CHASE CLIP", "PUBLISH"];
 /// the large 16:10 panel used by the image-model chapter

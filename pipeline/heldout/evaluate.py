@@ -5,7 +5,7 @@
     RS_HOLDOUT=2.5:0.5:2.25 python -m pipeline.heldout.evaluate --out /private/report
 
 Run it from a drive workspace (needs data/, calib/, poses/, masks/, photo/ and the ground atlas). Output is
-numbers only unless --panels is given; panels show the footage, so keep them private. See README.md here.
+numbers only unless --panels is given; panels show the footage, so keep them private.
 """
 
 import argparse

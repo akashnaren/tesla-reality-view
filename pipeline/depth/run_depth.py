@@ -37,7 +37,7 @@ import numpy as np  # noqa: E402
 
 KF_PATH = RS / "depth" / "keyframes.json"
 MAX_RAY_DEG = 88.0
-# --model auto: the bake-off winner per lens (REPORT.md)
+# --model auto: the bake-off winner per lens
 AUTO_MODEL = {"front": "da3-large-1.1", "back": "da3-large-1.1",
               "left_pillar": "mapanything-nomask", "right_pillar": "mapanything-nomask",
               "left_repeater": "mapanything-nomask", "right_repeater": "mapanything-nomask"}

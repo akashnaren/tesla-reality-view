@@ -1,4 +1,4 @@
-// Photographic layers (pipeline/ibr/FORMAT.md, "photo-layers" v1): photographs chosen by which real exposure was
+// Photographic layers ("photo-layers" v1): photographs chosen by which real exposure was
 // taken nearest the virtual camera, drawn as a world-aligned sky at infinity, one blended backdrop curtain per
 // selected knot, upright canonical cut-outs and per-exposure movers. Any splat scene can borrow another scene's
 // layers: everything here lives in the layers' own (photo) frame, tied to the viewer's scene by a per-time
@@ -129,7 +129,7 @@ class TexCache {
   private async decode(url: string) {
     const r = await fetch(new URL(url, this.base).href);
     if (!r.ok) throw new Error(`${url}: ${r.status}`);
-    // raw code values: no colour management, no premultiplication (FORMAT.md, texture conventions)
+    // raw code values: no colour management, no premultiplication
     return createImageBitmap(await r.blob(), { colorSpaceConversion: "none", premultiplyAlpha: "none" });
   }
 
@@ -422,7 +422,7 @@ function lens(name: string, rs: BaseRec[]): Lens {
   return L;
 }
 
-/** per-camera choice and knot weights (FORMAT.md "Source selection"); eye E and look direction D in the photo frame */
+/** per-camera choice and knot weights; eye E and look direction D in the photo frame */
 function select(lenses: Lens[], T: number, S: number, E: THREE.Vector3, D: THREE.Vector3) {
   const ch: { J: number; lens: Lens; i: number; f: number; angle: number }[] = [];
   const a = new THREE.Vector3();

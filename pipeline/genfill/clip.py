@@ -1,4 +1,4 @@
-"""A generated chase clip for the viewer's Generative mode (viewer/README.md).
+"""A generated chase clip for the viewer's Generative mode.
 
 render  (.venv)  default chase view from viewer/tools/chase-track.ts poses: sky panorama, ground splats,
                  the photographic ground atlas (scene/<s>/ground, sampled with pipeline.groundtex.proof's
@@ -864,7 +864,7 @@ def unpublish(scene_dirs, name):
 
 def encode(out, tag, scene_dirs, name, crf=18, provenance=True, n0=0, n1=None):
     """H.264 clip into each scene's generated/ and generated.json. With provenance, the frame's mask is
-    stacked below the picture (viewer/README.md): 255 observed, 170 repaired, 85 filled (made up: no
+    stacked below the picture: 255 observed, 170 repaired, 85 filled (made up: no
     splat surface, ground the atlas predicted, or sky the fixer redrew), 0 none."""
     out = Path(out)
     meta = J(out / "frames.json")
