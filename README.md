@@ -34,8 +34,3 @@ There are 6 cameras: front, back, left pillar, right pillar, left repeater, righ
 
 - [HW3 full video](https://drive.google.com/file/d/1wrJrFX9TF9QJ_LQ5OA2uNby5U-PCA5k6/view) 
 - [HW4 full video](https://drive.google.com/file/d/1bUQ0fuMbEUmO9TkYo1sT9xeVeZQVzrxu/view) 
-## Run
-
-1. Use an Apple Silicon Mac.
-2. Put the clips in a folder. HW3: front, back, left repeater, right repeater. HW4: those four plus left and right pillar, with `RS_CAMS=6`.
-3. From the repository root:
