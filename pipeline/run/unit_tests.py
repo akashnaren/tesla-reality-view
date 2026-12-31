@@ -18,6 +18,7 @@ COMMANDS = [
     [PY, "-m", "pipeline.run.raw_selftest"],
     [PY, "-m", "pipeline.heldout.selftest"],
     [PY, "-m", "pipeline.poses.test_determinism"],
+    [PY, "-m", "pipeline.road.test_poses"],
     [PY, "-m", "pipeline.run.test_stage_cache"],
 ]
 
