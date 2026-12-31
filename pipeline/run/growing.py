@@ -4,6 +4,7 @@ import os, sys, subprocess, time, urllib.request, hashlib
 from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
+from safe_write import safe_binary_write
 from stages import read, cache, HOME
 from transactions import atomic_json, content_signature
 
@@ -203,7 +204,7 @@ def merge(req, out):
         arr = np.concatenate(chunks)
         if not len(arr):
             continue
-        with dst.open("wb") as f:
+        with safe_binary_write(dst) as f:
             f.write(binary_header(len(arr)))
             arr.astype("<f4", copy=False).tofile(f)
         tiles.append(

@@ -9,14 +9,16 @@ import cv2
 import numpy as np
 from pipeline.ingest.ingest import CAMS, parse_packet
 from pipeline.ingest.ingest import main as index
+from pipeline.storage.paths import safe_mkdir, safe_write_text, write_root_for
 
 
 def write(path, obj):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".next")
-    tmp.write_text(json.dumps(obj, allow_nan=False, separators=(",", ":")))
-    tmp.replace(path)
+    root = write_root_for(path if path.is_absolute() else Path.cwd() / path)
+    if path.parent != Path("."):
+        safe_mkdir(path.parent if path.is_absolute() else Path.cwd() / path.parent, root)
+    payload = json.dumps(obj, allow_nan=False, separators=(",", ":"))
+    safe_write_text(path if path.is_absolute() else Path.cwd() / path, payload, root)
 
 
 def inventory(source, bounds, rig_path):

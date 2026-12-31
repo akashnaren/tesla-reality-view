@@ -33,8 +33,19 @@ def identity():
     )
 
 
+def _storage_paths():
+    try:
+        from pipeline.storage import paths
+    except ImportError:
+        root = str(Path(__file__).resolve().parents[2])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from pipeline.storage import paths
+    return paths
+
+
 def syncdir(p):
-    fd = os.open(p, os.O_RDONLY)
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
@@ -43,17 +54,15 @@ def syncdir(p):
 
 def atomic_json(p, obj):
     p = Path(p)
+    paths = _storage_paths()
+    if p.parent.is_symlink():
+        raise paths.PathEscape(f"destination directory must not be a symlink: {p.parent}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=p.parent, prefix="." + p.name + "-")
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(obj, f, indent=1, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(name, p)
-        syncdir(p.parent)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    if p.parent.is_symlink():
+        raise paths.PathEscape(f"destination directory must not be a symlink: {p.parent}")
+    payload = json.dumps(obj, indent=1, allow_nan=False).encode()
+    paths.exclusive_replace_bytes(p, payload, p.parent)
+    syncdir(p.parent)
 
 
 @contextlib.contextmanager
@@ -61,8 +70,15 @@ def lock(p, blocking, who, **labels):
     # Never unlink the inode: a concurrent waiter may already hold its descriptor.
     # The kernel is authoritative even across reboot or PID reuse. The receipt
     # is diagnostic, not permission to break a live kernel lock.
+    p = Path(p)
+    paths = _storage_paths()
+    if p.parent.is_symlink():
+        raise paths.PathEscape(f"lock directory must not be a symlink: {p.parent}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a+") as f:
+    if p.parent.is_symlink():
+        raise paths.PathEscape(f"lock directory must not be a symlink: {p.parent}")
+    fd = paths.safe_open_lock(p, p.parent)
+    with os.fdopen(fd, "r+") as f:
         fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         f.seek(0)
         old = f.read()

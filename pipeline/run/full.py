@@ -11,6 +11,7 @@ import cv2 as cv
 import numpy as np
 from scipy.spatial import cKDTree
 
+from safe_write import safe_binary_write, safe_copy
 from stages import (
     HOME,
     PY,
@@ -42,7 +43,7 @@ def chase(scene, a, b, p):
         raise FileNotFoundError(
             f"{tool}: deploy the bundled viewer chase tool with pipeline/run/install.sh"
         )
-    with p.open("w") as f:
+    with safe_binary_write(p) as f:
         command("bun", tool, scene, a, b, 30, 1440, 900, stdout=f)
     frames = read(p)["frames"]
     if len(frames) < 2:
@@ -278,7 +279,7 @@ def merge():
         e = entries[0][2]
         p = dst / e["file"]
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("wb") as f:
+        with safe_binary_write(p) as f:
             f.write(binary_header(len(data)))
             data.astype("<f4", copy=False).tofile(f)
         tiles.append(
@@ -291,8 +292,8 @@ def merge():
         )
     src = Path("scene/road-stitched-v2")
     for f in ("drive.json", "rig.json"):
-        shutil.copy2(src / f, dst / f)
-    shutil.copy2("scene/live-v4/sky.jpg", dst / "sky.jpg")
+        safe_copy(src / f, dst / f)
+    safe_copy("scene/live-v4/sky.jpg", dst / "sky.jpg")
     write(
         dst / "map.json",
         dict(read(src / "map.json"), tiles=tiles, sky="sky.jpg", windows=windows),
@@ -374,7 +375,7 @@ def run(stage):
     elif stage == "attach":
         bake_movers()
         out = Path("scene/optimized")
-        shutil.copy2("work/run/objects.json", out / "objects.json")
+        safe_copy("work/run/objects.json", out / "objects.json")
         shutil.copytree("work/run/objects", out / "objects", dirs_exist_ok=True)
         shutil.copytree(base / "work/run/atlas", out / "ground", dirs_exist_ok=True)
     elif stage == "publish-full":

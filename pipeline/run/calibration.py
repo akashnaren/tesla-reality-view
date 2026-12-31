@@ -15,6 +15,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
 from raw import write
+from safe_write import safe_copy
 from stages import HOME, binlink, read
 
 sys.path.insert(0, str(HOME / "pipeline/calib"))
@@ -515,7 +516,7 @@ def solve_fresh():
         subprocess.run(cmd, check=True, env=env)
     dest = HOME / "calib"
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2("calib/rig.json", dest / "rig.json")
+    safe_copy("calib/rig.json", dest / "rig.json")
     shutil.copytree("calib/masks", dest / "masks", dirs_exist_ok=True)
     write(
         dest / "origin.json",

@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from safe_write import safe_binary_write, safe_copy
+
 
 def selection(words):
     if words in (["none"], ["all"]):
@@ -51,7 +53,7 @@ def render(out, scene, a, b, previous=None):
     # chase accepts 1 sample for a sub-frame tail; explicitly append the exact
     # endpoint so fractional telemetry boundaries don't leave a viewer gap.
     tool = HOME / "tools/run-chase/chase-track.js"
-    with track.open("w") as f:
+    with safe_binary_write(track) as f:
         command("bun", tool, scene, a, b, 30, 1440, 900, stdout=f)
     doc = read(track)
     frames = doc["frames"]
@@ -81,7 +83,7 @@ def render(out, scene, a, b, previous=None):
             (tag + "-prov", "png"),
         ]:
             (out / sub).mkdir(exist_ok=True)
-            shutil.copy2(p / sub / f"{old['n']:04d}.{ext}", out / sub / f"0000.{ext}")
+            safe_copy(p / sub / f"{old['n']:04d}.{ext}", out / sub / f"0000.{ext}")
         carry = ["--seed", tag]
         n0 = 1
     mod(

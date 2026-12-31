@@ -37,6 +37,25 @@ HOME = Path(os.getenv("RS_INSTALL", HERE.parents[1])).resolve()
 if str(HOME) not in sys.path:
     sys.path.insert(0, str(HOME))
 from pipeline.common.render_target import require_render_host
+from pipeline.storage.config import cache_home, load_config as load_storage_config
+from pipeline.storage.disk import DiskPressureStop
+from pipeline.storage.manifest import refresh_manifest
+from pipeline.storage.paths import (
+    contain_run,
+    default_runs_root,
+    iter_mp4_for_fingerprint,
+    safe_append,
+    safe_mkdir,
+    safe_read_text,
+    safe_write_text,
+    verified_pipeline_symlink,
+)
+from pipeline.storage.workspace import (
+    locate_run,
+    mark_encoded,
+    mark_failed,
+    resume_base,
+)
 PREVIEW = [
     "inventory",
     "ingest",
@@ -132,7 +151,17 @@ ART = {
 
 
 def read(p):
-    return json.loads(Path(p).read_text())
+    p = Path(p)
+    if p.is_symlink():
+        # begin() links inventory.json into each generation. Only that verified
+        # in-run link may be read. Every other symlink stays refused.
+        target = None
+        if p.name == "inventory.json":
+            target = verified_pipeline_symlink(p, p.parent)
+        if target is None:
+            raise ValueError(f"refusing to read a symlink: {p}")
+        return json.loads(target.read_text())
+    return json.loads(p.read_text())
 
 
 def stamp():
@@ -470,9 +499,15 @@ def run(a):
         require_render_host(cli_override=getattr(a, "allow_non_mac_render", False))
         if getattr(a, "allow_non_mac_render", False):
             os.environ["RS_ALLOW_NON_MAC_RENDER"] = "1"
-    base = HOME / "work/drives" / a.name
-    p = base / "manifest.json"
+    storage_cfg = load_storage_config()
+    try:
+        base = locate_run(a.name, config=storage_cfg, legacy_home=HOME)
+    except FileNotFoundError:
+        base = None
     if a.action == "status":
+        if base is None:
+            raise FileNotFoundError(f"no run workspace for {a.name}")
+        p = base / "manifest.json"
         m = read(p)
         print(f"{a.name}: {m['workspace']}")
         for k, v in m["stages"].items():
@@ -497,29 +532,79 @@ def run(a):
             print(m["viewer"])
         return
     src = Path(a.footage).expanduser().resolve(strict=True)
-    params = dict(footage=str(src), window=a.window, name=a.name)
-    raw = digest(
-        [
-            (str(q.relative_to(src)), q.stat().st_size, q.stat().st_mtime_ns)
-            for q in sorted(src.rglob("*.mp4"))
-        ]
-    )
-    clock_path = src / "window-clock.json"
-    if clock_path.is_file():
-        raw = digest([raw, content_signature(clock_path)])
-    base.mkdir(parents=True, exist_ok=True)
-    from clips import selection
-
-    clip_select = selection(a.clip)
-    stages = PREVIEW + (FULL if a.quality == "full" else [])
+    if getattr(a, "allow_non_mac_render", False) and not os.getenv(
+        storage_cfg["work_root_env"]
+    ):
+        raise ValueError(
+            "unit-test renders must set RS_WORK_ROOT to a temporary directory"
+        )
+    if os.getenv(storage_cfg["work_root_env"]) and not os.getenv("RS_STORAGE_TEST"):
+        raise ValueError(
+            "RS_WORK_ROOT override requires RS_STORAGE_TEST=1 (unit tests only)"
+        )
     py = HOME / ".venv/bin/python"
     if not py.exists():
         raise ValueError(f"Studio installation not found: {py}")
-    for k in [a.start, a.only]:
-        if k and k not in stages:
-            raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
     who = identity()
-    with lock(base / "runner.lock", False, who, drive=a.name) as runner_lease:
+    lock_base = _run_lock_base(a.name, storage_cfg)
+    with lock(lock_base / "runner.lock", False, who, drive=a.name) as runner_lease:
+        try:
+            prepared = resume_base(
+                a.name, footage=src, config=storage_cfg, legacy_home=HOME
+            )
+        except DiskPressureStop as exc:
+            raise ValueError(f"disk pressure hard stop: {exc}") from exc
+        if prepared["disk"]["level"] == "warn":
+            print(
+                "disk pressure warning: " + "; ".join(prepared["disk"]["reasons"]),
+                flush=True,
+            )
+        base = prepared["path"]
+        p = base / "manifest.json"
+        params = dict(footage=str(src), window=a.window, name=a.name)
+        raw = digest(
+            [
+                (str(q.relative_to(src)), q.stat().st_size, q.stat().st_mtime_ns)
+                for q in sorted(iter_mp4_for_fingerprint(src))
+            ]
+        )
+        clock_path = src / "window-clock.json"
+        if clock_path.is_file():
+            raw = digest([raw, content_signature(clock_path)])
+        from clips import selection
+
+        clip_select = selection(a.clip)
+        stages = PREVIEW + (FULL if a.quality == "full" else [])
+        for k in [a.start, a.only]:
+            if k and k not in stages:
+                raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
+        try:
+            _run_locked(
+                a, base, p, src, params, raw, clip_select, stages, py, who, runner_lease
+            )
+        except BaseException:
+            mark_failed(base)
+            if (base / "run-manifest.json").is_file():
+                refresh_manifest(base)
+            raise
+
+
+def _run_lock_base(name, storage_cfg):
+    """Directory that will hold runner.lock. Created before resume_base mutates it."""
+    try:
+        return locate_run(name, config=storage_cfg, legacy_home=HOME)
+    except FileNotFoundError:
+        runs = default_runs_root(config=storage_cfg)
+        runs.mkdir(parents=True, exist_ok=True)
+        path = contain_run(runs, name)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+
+def _run_locked(a, base, p, src, params, raw, clip_select, stages, py, who, runner_lease):
+    if runner_lease is None:
+        raise ValueError("runner lock must be held before resume")
+    if True:
         m = read(p) if p.exists() else {}
         fingerprint = digest([params, raw])
         old = m.get("fingerprint")
@@ -669,7 +754,7 @@ def run(a):
                     f"{k}: prerequisite missing or stale; resume without --from/--only"
                 )
             log = base / "logs" / f"{time.time_ns()}-{k}.log"
-            log.parent.mkdir(exist_ok=True)
+            safe_mkdir(base / "logs", base)
             cmd = [str(py), str(HERE / "stages.py"), k]
             if k == "inventory":
                 cmd += [str(src), json.dumps(a.window)]
@@ -690,7 +775,7 @@ def run(a):
                     f: prev.get(f)
                     for f in ("status", "owner", "generation", "log", "queued")
                 }
-            log.write_text(shlex.join(cmd) + "\n")
+            safe_write_text(log, shlex.join(cmd) + "\n", base)
             rec[k] = r
             dump(p, m)
             for later in (PREVIEW + FULL)[i + 1 :]:
@@ -702,7 +787,7 @@ def run(a):
                 # expensive stages (including CPU Ceres) share the installation lock.
                 lease = (
                     lock(
-                        HOME / "work/locks/reconstruction.lock",
+                        cache_home() / "locks" / "reconstruction.lock",
                         True,
                         who,
                         drive=a.name,
@@ -731,7 +816,7 @@ def run(a):
                                 str(j["pid"]) for j in busy
                             )
                             if busy != r.get("blockers"):
-                                with log.open("a") as f:
+                                with safe_append(log, base) as f:
                                     print(stamp(), r["detail"], file=f)
                             r["blockers"] = busy
                             dump(p, m)
@@ -743,7 +828,7 @@ def run(a):
                     )
                     dump(p, m)
                     print(k, shlex.join(cmd), "log", log, flush=True)
-                    with log.open("a") as f:
+                    with safe_append(log, base) as f:
                         f.flush()
                         child = subprocess.Popen(
                             cmd,
@@ -812,7 +897,9 @@ def run(a):
                         r["warnings"] = measured["warnings"]
                 r["commands_run"] = [
                     line[2:]
-                    for line in log.read_text(errors="replace").splitlines()
+                    for line in safe_read_text(
+                        log, base, errors="replace"
+                    ).splitlines()
                     if line.startswith("$ ")
                 ]
                 r.update(
@@ -820,12 +907,17 @@ def run(a):
                     duration_s=round(time.monotonic() - start, 3) if start else 0,
                 )
                 dump(p, m)
+                if (base / "run-manifest.json").is_file():
+                    refresh_manifest(base)
             if a.only == k:
                 break
         if a.quality == "full" and a.only not in PREVIEW:
             from progressive import advance
 
             advance(base, root, env, m, p, runner_lease, a, clip_select)
+        mark_encoded(base, only=a.only)
+        if (base / "run-manifest.json").is_file():
+            refresh_manifest(base)
         if m.get("viewer"):
             print(m["viewer"])
 
