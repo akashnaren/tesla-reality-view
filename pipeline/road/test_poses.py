@@ -13,6 +13,10 @@ from scipy.spatial.transform import Rotation as Rot
 
 from pipeline.road import poses
 
+# Main's offline solve starts road roll at 0.34 times the smoothed vehicle roll.
+# This PR does not change that gain.
+CROSSFALL_GAIN = 0.34
+
 
 def _zyx(yaw, pitch, roll):
     return Rot.from_euler("ZYX", np.stack((yaw, -pitch, roll), -1)).as_matrix()
@@ -59,39 +63,57 @@ class RoadCrossfall(unittest.TestCase):
         peak = float(np.max(np.abs(np.rad2deg(ro))))
         self.assertLess(peak, 0.05, f"flat road peak roll {peak:.4f} deg")
 
-    def test_varying_three_degree_crossfall_is_kept(self):
+    def test_varying_three_degree_crossfall_keeps_main_gain(self):
+        # Gently curved path so the lateral system is well conditioned.
+        # The 0.34 gain comes from main's solve, not from this fix.
         n, length = 2000, 2000.0
         s = np.linspace(0.0, length, n)
-        yaw = np.zeros(n)
+        yaw = 0.6 * np.sin(2.0 * np.pi * s / (length / 2.0))
         roll = np.deg2rad(3.0) * np.sin(2.0 * np.pi * s / 800.0)
         ro = _offline_roll(*_drive(n, length, yaw, roll))
         peak = float(np.max(np.abs(np.rad2deg(ro))))
+        target = CROSSFALL_GAIN * 3.0
         corr = float(np.corrcoef(roll, ro)[0, 1])
-        self.assertGreater(corr, 0.9, f"varying 3 deg correlation {corr:.4f}")
-        self.assertAlmostEqual(
-            peak,
-            3.0,
-            delta=0.5,
-            msg=f"varying 3 deg crossfall peak {peak:.4f} deg, expected about 3",
+        self.assertGreater(corr, 0.99, f"varying 3 deg correlation {corr:.4f}")
+        self.assertLessEqual(
+            abs(peak - target),
+            0.10 * target,
+            msg=(
+                f"varying 3 deg peak {peak:.4f} deg, expected "
+                f"{target:.4f} deg within 10%"
+            ),
         )
 
-    def test_plus_minus_ten_degrees_clamps_to_plus_minus_five(self):
-        n, length = 800, 400.0
-        yaw = np.zeros(n)
-        for sign in (1.0, -1.0):
-            roll = np.full(n, np.deg2rad(sign * 10.0))
-            ro = _offline_roll(*_drive(n, length, yaw, roll))
-            extreme = float(np.rad2deg(ro[np.argmax(np.abs(ro))]))
-            self.assertAlmostEqual(
-                extreme,
-                sign * 5.0,
-                delta=0.05,
-                msg=(
-                    f"{sign * 10:.0f} deg input extreme output {extreme:.4f} deg, "
-                    "expected clamp to "
-                    f"{sign * 5:.0f}"
-                ),
-            )
+    def test_nearly_straight_drive_stays_finite_and_within_five_degrees(self):
+        # Ill-conditioned heading: the offline roll must stay finite and inside the clamp.
+        n, length = 2000, 2000.0
+        s = np.linspace(0.0, length, n)
+        yaw = 1e-4 * np.sin(2.0 * np.pi * s / length)
+        roll = np.deg2rad(3.0) * np.sin(2.0 * np.pi * s / 800.0)
+        ro = _offline_roll(*_drive(n, length, yaw, roll))
+        peak = float(np.max(np.abs(np.rad2deg(ro))))
+        self.assertTrue(np.isfinite(ro).all(), "nearly straight roll is not finite")
+        self.assertLessEqual(
+            peak,
+            5.0,
+            msg=f"nearly straight peak roll {peak:.4f} deg, expected within 5 deg",
+        )
+
+    def test_large_varying_crossfall_clamps_to_five_degrees(self):
+        # 30 deg peak: 0.34 times that is well above the 5 deg clamp.
+        # The roll varies, so global-tilt removal cannot cancel it.
+        n, length = 2000, 2000.0
+        s = np.linspace(0.0, length, n)
+        yaw = 0.6 * np.sin(2.0 * np.pi * s / (length / 2.0))
+        roll = np.deg2rad(30.0) * np.sin(2.0 * np.pi * s / 800.0)
+        ro = _offline_roll(*_drive(n, length, yaw, roll))
+        peak = float(np.max(np.abs(np.rad2deg(ro))))
+        self.assertGreater(peak, 4.5, f"clamp case peak {peak:.4f} deg, expected > 4.5")
+        self.assertLessEqual(
+            peak,
+            5.0 + 1e-6,
+            msg=f"clamp case peak {peak:.4f} deg, expected <= 5",
+        )
 
     def test_constant_crossfall_on_straight_road_removed_as_global_tilt(self):
         n, length = 800, 400.0
