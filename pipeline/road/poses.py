@@ -60,29 +60,18 @@ def arena(ctx, F, live):
         slope = np.gradient(
             Z
         )  # retain integrated grade and solve the two mean-normal equations with smooth crossfall only
-        roll_lim = np.deg2rad(5.0)
         for _ in range(4):
             lateral = np.column_stack((-sg, cg))
             nxy = (
                 np.column_stack((cg, sg)) * (-np.sin(slope) * np.cos(gr))[:, None]
                 + lateral * (-np.sin(gr))[:, None]
             )
-            A = lateral.T @ lateral
-            # Ridge toward zero crossfall. lambda = sigma_max(A)^2 / 1e4 keeps
-            # the effective condition number near or below 100 when A is flat.
-            sigma_max = float(np.linalg.eigvalsh(A).max())
-            lam = sigma_max**2 / 1e4
-            coef = np.linalg.solve(A + lam * np.eye(2), nxy.sum(0))
-            step = lateral @ coef
-            step = (step + np.pi) % (2 * np.pi) - np.pi
-            step = np.clip(step, -roll_lim, roll_lim)
-            gr = gr + step
-            gr = (gr + np.pi) % (2 * np.pi) - np.pi
-            gr = np.clip(gr, -roll_lim, roll_lim)
+            gr += (
+                lateral
+                @ np.linalg.lstsq(lateral.T @ lateral, nxy.sum(0), rcond=None)[0]
+            )
         rp = go(slope)
         ro = go(gr)
-        ro = (ro + np.pi) % (2 * np.pi) - np.pi
-        ro = np.clip(ro, -roll_lim, roll_lim)
         H = go(Z - Z[0])
     else:
         rp = np.zeros(len(t))
