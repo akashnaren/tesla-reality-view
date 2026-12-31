@@ -3,6 +3,7 @@
     python -m pipeline.poses.test_determinism
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -140,7 +141,29 @@ def run_poses(root):
     hashes["cross_tracks"] = hash_npz(root / "work/poses/cross-tracks.npz")
     hashes["offline_poses"] = hash_npz(root / "poses/ego_v1.npz")
     hashes["offline_fit"] = hash_npz(root / "work/poses/offline-fit.npz")
+    hashes["offline_pose_arrays"] = npz_array_digests(root / "poses/ego_v1.npz")
+    hashes["offline_fit_arrays"] = npz_array_digests(root / "work/poses/offline-fit.npz")
     return hashes
+
+
+def npz_array_digests(path):
+    path = Path(path)
+    digests = {}
+    with np.load(path) as bundle:
+        for key in sorted(bundle.files):
+            array = np.ascontiguousarray(bundle[key])
+            digest = hashlib.sha256()
+            digest.update(key.encode())
+            digest.update(str(array.dtype).encode())
+            digest.update(np.asarray(array.shape, np.int64).tobytes())
+            digest.update(array.tobytes())
+            digests[key] = digest.hexdigest()
+    return digests
+
+
+def differing_npz_arrays(first, second):
+    keys = sorted(set(first) | set(second))
+    return [key for key in keys if first.get(key) != second.get(key)]
 
 
 # Cross-camera landmark count from main's FLANN matcher on this fixture.
@@ -173,6 +196,17 @@ class MatchingDeterminism(unittest.TestCase):
 
 
 class PoseStageDeterminism(unittest.TestCase):
+    def test_differing_pose_arrays_are_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.npz"
+            second = Path(tmp) / "second.npz"
+            np.savez(first, T_world_ego=np.zeros(2), sigma_pos=np.ones(2), sigma_rot=np.zeros(2))
+            np.savez(second, T_world_ego=np.zeros(2), sigma_pos=np.ones(2) + 1e-15, sigma_rot=np.zeros(2))
+            self.assertEqual(
+                differing_npz_arrays(npz_array_digests(first), npz_array_digests(second)),
+                ["sigma_pos"],
+            )
+
     def test_pose_stage_twice_same_hashes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -199,8 +233,26 @@ class PoseStageDeterminism(unittest.TestCase):
             0.10 * PRE_CHANGE_CROSS_LANDMARKS,
         )
         self.assertEqual(first["cross_tracks"], second["cross_tracks"])
-        self.assertEqual(first["offline_poses"], second["offline_poses"])
-        self.assertEqual(first["offline_fit"], second["offline_fit"])
+        self.assertEqual(
+            first["offline_poses"],
+            second["offline_poses"],
+            "offline pose arrays differ: "
+            + ", ".join(
+                differing_npz_arrays(
+                    first["offline_pose_arrays"], second["offline_pose_arrays"]
+                )
+            ),
+        )
+        self.assertEqual(
+            first["offline_fit"],
+            second["offline_fit"],
+            "offline fit arrays differ: "
+            + ", ".join(
+                differing_npz_arrays(
+                    first["offline_fit_arrays"], second["offline_fit_arrays"]
+                )
+            ),
+        )
 
     def test_alignment_snapshot_hashes_first_atlas_and_rig(self):
         with tempfile.TemporaryDirectory() as tmp:

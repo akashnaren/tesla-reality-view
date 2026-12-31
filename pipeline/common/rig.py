@@ -195,15 +195,22 @@ class Camera:
 
     def project(self, X_cam):
         X = np.asarray(X_cam, float)
+        # (N, 3) columns are not contiguous. NumPy 1.26 can return a different
+        # last bit for the same values when arctan2 reads those strided views.
+        xy_in = X[..., :2]
         z = X[..., 2]
-        rho = np.linalg.norm(X[..., :2], axis=-1)
+        if not np.asarray(xy_in).flags.c_contiguous:
+            xy_in = np.array(xy_in, dtype=float, order="C", copy=True)
+        if not np.asarray(z).flags.c_contiguous:
+            z = np.array(z, dtype=float, order="C", copy=True)
+        rho = np.linalg.norm(xy_in, axis=-1)
         if self.model == "OPENCV_FISHEYE":
             t = np.arctan2(rho, z)
             q = self._radial(t) / np.maximum(rho, 1e-300)
-            xy = X[..., :2] * q[..., None]
+            xy = xy_in * q[..., None]
             geom = (t < self.limit) & ((rho > 0) | (z > 0))
         else:
-            xy = self._brown(X[..., :2] / np.where(z > 0, z, 1)[..., None])
+            xy = self._brown(xy_in / np.where(z > 0, z, 1)[..., None])
             geom = z > 0
         uv = xy * self.params[:2] + self.params[2:4]
         return uv, geom & np.all(np.isfinite(X), axis=-1) & self.mask_at(uv)
