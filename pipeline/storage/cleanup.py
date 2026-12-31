@@ -4,6 +4,8 @@ Dry-run is the default. Pass apply=True to delete eligible scratch and
 intermediates. Final-video deletion stays report-only until config says
 otherwise and two checksum-gate renders have passed. Source TeslaCam clips
 are never deleted. Published scenes and live symlink targets are never deleted.
+After a full encode and a live Drive proof, cleanup removes extracted generation
+frames. A later resume re-extracts those frames from the source clips.
 """
 
 import fcntl
@@ -376,8 +378,8 @@ def classify_action(
     if _generation_jpeg(rel) and kind == "frame":
         if locked:
             return "keep", "runner.lock is present"
-        if failed or not encoded:
-            return "keep", "generation frame kept until a verified export"
+        if failed or not manifest.get("encode_complete"):
+            return "keep", "generation frame kept until a full encode finishes"
         if verified:
             return "delete", "extracted frame deleted after verified export"
         return "keep", "extracted frame kept until Drive proof"
@@ -439,17 +441,8 @@ def classify_action(
     return "keep", "unclassified file retained"
 
 
-def _encoded_status(manifest):
-    return (manifest.get("status") or "") in {
-        "encoded",
-        "ready_for_drive",
-        "drive_verified",
-        "drive_unverified",
-    }
-
-
 def _may_delete_data_linked_jpeg(path, run_path, manifest, live_targets, verified):
-    if not verified or not _encoded_status(manifest):
+    if not verified or not manifest.get("encode_complete"):
         return False
     try:
         relative = str(Path(path).relative_to(run_path))

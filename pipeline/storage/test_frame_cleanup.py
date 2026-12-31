@@ -7,6 +7,9 @@ import time
 import unittest
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "run"))
 
 from transactions import begin, initialize, promote
@@ -257,6 +260,71 @@ class FrameCleanup(unittest.TestCase):
         cleanup(runs_root=self.root, apply=True, now=time.time())
         self.assertEqual(stale.read_bytes(), b"frame-jpeg")
         self.assertTrue(self.clip.is_file())
+
+    def test_only_run_keeps_jpeg_after_verified_export(self):
+        stale = self._jpeg("old")
+        record_written(stale)
+        mark_encoded(self.run, only="ingest")
+        self._prove()
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher)
+        self.assertEqual(stale.read_bytes(), b"frame-jpeg")
+        manifest = load_manifest(self.run)
+        self.assertEqual(manifest["status"], "drive_verified")
+        self.assertFalse(manifest.get("encode_complete"))
+        self.assertTrue(self.clip.is_file())
+
+    def test_later_begin_clears_an_earlier_encode_complete_flag(self):
+        stale = self._jpeg("old")
+        record_written(stale)
+        mark_encoded(self.run)
+        self._prove()
+        fingerprint = self.run / "0123456789abcdef"
+        initialize(fingerprint)
+        begin(fingerprint, "poses", ["work/poses", "poses"])
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher)
+        self.assertEqual(stale.read_bytes(), b"frame-jpeg")
+        self.assertFalse(load_manifest(self.run).get("encode_complete"))
+
+    def test_ingest_validation_reextracts_cleaned_frames(self):
+        root = self.run / "ingest-check"
+        frames = root / "data" / "drive" / "frames" / "front"
+        frames.mkdir(parents=True)
+        (root / "data" / "drive" / "cams").mkdir(parents=True)
+        (root / "inventory.json").write_text(
+            '{"clips":[{"name":"clip"}],"windows":[[0,1]],"counts":{"front":2}}\n'
+        )
+        (root / "data" / "drive" / "meta.json").write_text(
+            '{"cams":["front"],"sizes":{"front":[4,4]}}\n'
+        )
+        (root / "data" / "drive" / "cams" / "front.json").write_text(
+            '[{"n":0,"t":0.0},{"n":1,"t":0.1}]\n'
+        )
+        np.savez(
+            root / "data" / "drive" / "timeline.npz",
+            t=np.array([0.0, 0.1]),
+            speed=np.array([1.0, 1.0]),
+            x=np.array([0.0, 0.1]),
+            y=np.array([0.0, 0.0]),
+            yaw=np.array([0.0, 0.0]),
+        )
+        for name in ("000000.jpg", "000001.jpg"):
+            Image.new("RGB", (4, 4), (20, 40, 60)).save(frames / name, format="JPEG")
+        for path in frames.glob("*.jpg"):
+            path.unlink()
+
+        def restore():
+            frames.mkdir(parents=True, exist_ok=True)
+            for name in ("000000.jpg", "000001.jpg"):
+                Image.new("RGB", (4, 4), (20, 40, 60)).save(frames / name, format="JPEG")
+
+        from pipeline.run import drive
+
+        drive.reextract_ingest_frames = lambda workspace: restore()
+        drive.validate(root, "ingest")
+        self.assertTrue((frames / "000000.jpg").is_file())
+        self.assertTrue((frames / "000001.jpg").is_file())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # dashsplat drive runner
 
-**Render on your Mac.** The Mac mini is the only render target (`pipeline/run/render-target.json`). `drive.py run` and `stages.py` exit on any other host unless the unit-test override is set. Working files go under `~/Library/Caches/tesla-reality-view/runs/<run_id>/` (`RS_WORK_ROOT` overrides that path for unit tests). Each run records temp files in `run-manifest.json`. Disk pressure is checked before the run. Cleanup is `python -m pipeline.storage cleanup` (dry-run unless `--apply`). Source clips are never deleted. Do not commit render artifacts.
+**Render on your Mac.** The Mac mini is the only render target (`pipeline/run/render-target.json`). `drive.py run` and `stages.py` exit on any other host unless the unit-test override is set. Working files go under `~/Library/Caches/tesla-reality-view/runs/<run_id>/` (`RS_WORK_ROOT` overrides that path for unit tests). Each run records temp files in `run-manifest.json`. Disk pressure is checked before the run. Cleanup is `python -m pipeline.storage cleanup` (dry-run unless `--apply`). After a full encode and a live Drive proof, cleanup removes extracted frames. A later resume re-extracts those frames from the source clips. Source clips are never deleted. Do not commit render artifacts.
 
 ## On your machine
 
