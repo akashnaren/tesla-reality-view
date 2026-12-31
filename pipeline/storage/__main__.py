@@ -2,7 +2,7 @@
 
     python -m pipeline.storage export --run-id NAME --final PATH
     python -m pipeline.storage prove --run-id NAME --metadata fake-drive.json
-    python -m pipeline.storage cleanup [--apply] [--run-id NAME]
+    python -m pipeline.storage cleanup [--apply] [--failed] [--run-id NAME]
 """
 
 import argparse
@@ -37,11 +37,24 @@ def main(argv=None):
         action="store_true",
         help="delete eligible scratch and intermediates; default is dry-run",
     )
+    clean.add_argument(
+        "--failed",
+        action="store_true",
+        help=(
+            "manual cleanup of failed or incomplete runs; dry-run unless --apply. "
+            "Never used by the runner."
+        ),
+    )
     args = parser.parse_args(argv)
     root = Path(args.work_root) if getattr(args, "work_root", None) else None
     try:
         if args.action == "cleanup":
-            report = cleanup(runs_root=root, run_id=args.run_id, apply=args.apply)
+            report = cleanup(
+                runs_root=root,
+                run_id=args.run_id,
+                apply=args.apply,
+                failed=args.failed,
+            )
             print(json.dumps(report, indent=1, default=str))
             return 0 if report["ok"] else 1
         if args.action == "export":

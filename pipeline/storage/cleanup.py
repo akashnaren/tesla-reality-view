@@ -4,11 +4,18 @@ Dry-run is the default. Pass apply=True to delete eligible scratch and
 intermediates. Final-video deletion stays report-only until config says
 otherwise and two checksum-gate renders have passed. Source TeslaCam clips
 are never deleted. Published scenes and live symlink targets are never deleted.
+A generated working file is deleted only after a full encode and a live
+re-verified Drive proof. Failed or incomplete runs keep every working file.
+`cleanup --failed` is the manual path for those leftovers. It stays a dry-run
+unless `--apply` is also passed, and it is never called by the runner.
+A later resume re-extracts cleaned frames from the source clips.
 """
 
 import fcntl
 import json
 import os
+import stat
+import sys
 import time
 from pathlib import Path
 
@@ -182,6 +189,34 @@ def pointed_by_live_symlink(path, targets):
     return False
 
 
+def _live_targets_covering(path, targets):
+    path_abs = abspath(path)
+    covering = []
+    for target in targets:
+        if path_abs == target:
+            covering.append(target)
+            continue
+        try:
+            path_abs.relative_to(target)
+        except ValueError:
+            continue
+        covering.append(target)
+    return covering
+
+
+def generation_jpeg_held_only_by_data_link(path, targets):
+    """True when the only live links covering this file are `data` directory links.
+
+    A later stage symlinks `data` to the ingest directory. That link keeps the
+    frames while a resume still needs them. It is not a reason to keep those
+    JPEGs after a verified export. Any other live target still keeps the file.
+    """
+    covering = _live_targets_covering(path, targets)
+    if not covering:
+        return False
+    return all(Path(target).name == "data" for target in covering)
+
+
 def file_proof_is_current(run_path, relative, config=None, fetcher=None):
     try:
         reverify_file_proof(run_path, relative, config=config, fetcher=fetcher)
@@ -269,6 +304,14 @@ def runner_lock_held(run_path, config=None, now=None):
     return age_h < ttl
 
 
+def _generation_jpeg(relative):
+    """True for an extracted JPEG stored under a generation workspace."""
+    rel = str(relative).replace("\\", "/")
+    if not (rel.startswith(".generations/") or "/.generations/" in f"/{rel}"):
+        return False
+    return Path(rel).suffix.lower() in {".jpg", ".jpeg"}
+
+
 def pipeline_owned(relative):
     """True when the path sits in a directory the render pipeline writes."""
     parts = Path(relative).parts
@@ -304,19 +347,19 @@ def record_still_matches(path, entry):
 
 
 def classify_action(
-    entry, manifest, config, now, rollout, verified=False, locked=False, file_verified=False
+    entry,
+    manifest,
+    config,
+    now,
+    rollout,
+    verified=False,
+    locked=False,
+    file_verified=False,
+    failed_cleanup=False,
 ):
     rel = entry.get("path") or ""
     kind = retained_run_kind(rel) or entry.get("kind") or "intermediate"
     name = Path(rel).name
-    status = manifest.get("status") or ""
-    encoded = status in {
-        "encoded",
-        "ready_for_drive",
-        "drive_verified",
-        "drive_unverified",
-    }
-    failed = status == "failed"
     age_h = _age_hours(entry.get("mtime"), now)
     age_d = _age_days(entry.get("mtime"), now)
 
@@ -337,6 +380,23 @@ def classify_action(
     if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
         return "keep", "published scene retained"
 
+    if not manifest.get("encode_complete"):
+        if not failed_cleanup:
+            return "keep", "working file kept until a full encode finishes"
+        if locked:
+            return "keep", "runner.lock is present"
+    elif not verified:
+        return "keep", "working file kept until Drive proof re-verifies"
+
+    if _generation_jpeg(rel) and kind == "frame":
+        if locked:
+            return "keep", "runner.lock is present"
+        if manifest.get("encode_complete") and verified:
+            return "delete", "extracted frame deleted after verified export"
+        if failed_cleanup and age_h >= config["ttl_failed_scratch_hours"]:
+            return "delete", "failed-run frame older than 24h"
+        return "keep", "extracted frame kept"
+
     if kind not in RETAINED_KINDS and (
         rel.startswith(".generations/") or "/.generations/" in f"/{rel}"
     ):
@@ -351,12 +411,9 @@ def classify_action(
         return "keep", "stage hash retained for 30 days"
 
     if kind == "align_input":
-        finished = encoded or failed
-        if finished and age_h >= config["ttl_align_inputs_hours"]:
+        if age_h >= config["ttl_align_inputs_hours"]:
             return "delete", "alignment inputs older than 72h"
-        if finished:
-            return "keep", "alignment inputs retained for 72h"
-        return "keep", "run still in progress"
+        return "keep", "alignment inputs retained for 72h"
 
     if kind == "final" or rel.startswith("export/"):
         if not file_verified:
@@ -369,22 +426,18 @@ def classify_action(
         return "delete", "Drive proof re-verified and rollout allows final-video delete"
 
     if kind in SCRATCH_KINDS:
-        if encoded:
-            return "delete", "scratch deleted after a clean encode"
-        if failed and age_h >= config["ttl_failed_scratch_hours"]:
-            return "delete", "failed-run scratch older than 24h"
-        if failed:
+        if not manifest.get("encode_complete"):
+            if age_h >= config["ttl_failed_scratch_hours"]:
+                return "delete", "failed-run scratch older than 24h"
             return "keep", "failed-run scratch retained for 24h"
-        return "keep", "run still in progress"
+        return "delete", "scratch deleted after a clean encode and verified export"
 
     if kind in CACHE_KINDS:
-        if manifest.get("cache_intermediates"):
+        if manifest.get("cache_intermediates") or not manifest.get("encode_complete"):
             if age_h >= config["ttl_cached_intermediates_hours"]:
                 return "delete", "cached intermediate older than 72h"
             return "keep", "cached intermediate within 72h TTL"
-        if verified:
-            return "delete", "intermediate deleted after Drive proof"
-        return "keep", "intermediate kept until Drive proof"
+        return "delete", "intermediate deleted after Drive proof"
 
     if kind in LOG_KINDS:
         if age_d >= config["ttl_logs_days"]:
@@ -394,7 +447,19 @@ def classify_action(
     return "keep", "unclassified file retained"
 
 
-def safe_delete(path, run_path, manifest, live_targets=None):
+def _may_delete_data_linked_jpeg(path, run_path, manifest, live_targets, verified):
+    if not verified or not manifest.get("encode_complete"):
+        return False
+    try:
+        relative = str(Path(path).relative_to(run_path))
+    except ValueError:
+        return False
+    if not _generation_jpeg(relative):
+        return False
+    return generation_jpeg_held_only_by_data_link(path, live_targets or [])
+
+
+def safe_delete(path, run_path, manifest, live_targets=None, verified=False):
     path = Path(path)
     run_path = Path(run_path)
     if is_source_clip(path, manifest):
@@ -403,7 +468,10 @@ def safe_delete(path, run_path, manifest, live_targets=None):
         raise CleanupError(f"refusing to delete protected path: {path}")
     contain_path(path, run_path, allow_leaf_symlink=True)
     if live_targets and pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
-        raise CleanupError(f"refusing to delete live symlink target: {path}")
+        if not _may_delete_data_linked_jpeg(
+            path, run_path, manifest, live_targets, verified
+        ):
+            raise CleanupError(f"refusing to delete live symlink target: {path}")
     if path.is_dir() and not path.is_symlink():
         raise CleanupError(f"refusing to recursively delete directory: {path}")
     unlink_contained(path, run_path, allow_leaf_symlink=True)
@@ -416,7 +484,16 @@ def _authorize_root(runs_root, config=None, env=None):
     return authorize_runs_root(runs_root, config=config, env=env)
 
 
-def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetcher=None):
+def plan_run(
+    run_path,
+    config=None,
+    now=None,
+    rollout=None,
+    runs_root=None,
+    fetcher=None,
+    failed_cleanup=False,
+    locked=None,
+):
     cfg = config or load_config()
     run_path = Path(run_path)
     refuse_bot_box_root(run_path, config=cfg)
@@ -429,7 +506,8 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
     now = _now(now)
     rollout = rollout or {"checksum_gate_passes": 0, "runs": []}
     verified = proof_is_current(run_path, config=cfg, fetcher=fetcher)
-    locked = runner_lock_held(run_path, config=cfg, now=now)
+    if locked is None:
+        locked = runner_lock_held(run_path, config=cfg, now=now)
     live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
     actions = []
     for entry in manifest.get("files") or []:
@@ -449,6 +527,7 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
             verified=verified,
             locked=locked,
             file_verified=file_verified,
+            failed_cleanup=failed_cleanup,
         )
         try:
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
@@ -457,7 +536,13 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
             if is_source_clip(path, manifest):
                 action, reason = "keep", "source TeslaCam clip"
             elif pointed_by_live_symlink(path, live_targets) and not path.is_symlink():
-                action, reason = "keep", "live symlink target retained"
+                if not (
+                    action == "delete"
+                    and _may_delete_data_linked_jpeg(
+                        path, run_path, manifest, live_targets, verified
+                    )
+                ):
+                    action, reason = "keep", "live symlink target retained"
         except PathEscape as exc:
             action, reason = "refuse", str(exc)
         actions.append(
@@ -469,13 +554,19 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
                 "bytes": entry.get("bytes") or 0,
             }
         )
-    if manifest.get("cache_intermediates") and not locked:
+    if (
+        manifest.get("cache_intermediates")
+        and not locked
+        and manifest.get("encode_complete")
+        and verified
+    ):
         actions = _apply_lru(actions, cfg)
     return {
         "run_id": manifest["run_id"],
         "run_path": str(run_path),
         "actions": actions,
         "live_targets": [str(t) for t in live_targets],
+        "verified": verified,
     }
 
 
@@ -499,17 +590,84 @@ def _apply_lru(actions, config):
     return actions
 
 
-def apply_plan(plan, apply=False):
+def _fd_holds_flock(fd, ino):
+    """True only when this descriptor still holds the flock. None if unknown."""
+    info = Path(f"/proc/self/fdinfo/{fd}")
+    try:
+        text = info.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("lock:") and "FLOCK" in line and f":{ino} " in line:
+            return True
+    return False
+
+
+def _lock_path_is_free(path):
+    """True when a child process can take runner.lock right now."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            os._exit(2)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os._exit(1)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os._exit(0)
+        finally:
+            os.close(fd)
+    _pid, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def _cleanup_owns_runner_lock(owner):
+    """True only while cleanup's own fd still holds the same runner.lock inode."""
+    if owner is None:
+        return False
+    path = owner["path"]
+    try:
+        path_stat = os.lstat(path)
+        fd_stat = os.fstat(owner["fd"])
+    except OSError:
+        return False
+    if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
+        return False
+    if (path_stat.st_dev, path_stat.st_ino) != (owner["dev"], owner["ino"]):
+        return False
+    if (fd_stat.st_dev, fd_stat.st_ino) != (owner["dev"], owner["ino"]):
+        return False
+    held = _fd_holds_flock(owner["fd"], owner["ino"])
+    if held is not None:
+        return held
+    if _lock_path_is_free(path):
+        return False
+    try:
+        fcntl.flock(owner["fd"], fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def apply_plan(plan, apply=False, lock_owner=None):
     run_path = Path(plan["run_path"])
     if run_path.is_symlink():
         raise PathEscape(f"run directory must not be a symlink: {run_path}")
     manifest = load_manifest(run_path)
     live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
+    verified = bool(plan.get("verified"))
     deleted = []
     reported = []
     kept = []
     refused = []
     failures = []
+    lock_lost = False
+    require_lock = lock_owner is not None
     for item in plan["actions"]:
         path = run_path / item["path"]
         item_path = item["path"]
@@ -528,6 +686,10 @@ def apply_plan(plan, apply=False):
         if not apply:
             reported.append(dict(item, action="dry-run"))
             continue
+        if require_lock and (lock_lost or not _cleanup_owns_runner_lock(lock_owner)):
+            lock_lost = True
+            kept.append(dict(item, action="keep", reason="runner.lock was released"))
+            continue
         try:
             if Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts:
                 raise PathEscape(f"manifest path escapes work root: {item['path']}")
@@ -544,7 +706,17 @@ def apply_plan(plan, apply=False):
                     raise CleanupError(
                         f"refusing to delete changed file: {item['path']}"
                     )
-                safe_delete(path, run_path, manifest, live_targets=live_targets)
+                if require_lock and not _cleanup_owns_runner_lock(lock_owner):
+                    lock_lost = True
+                    kept.append(dict(item, action="keep", reason="runner.lock was released"))
+                    continue
+                safe_delete(
+                    path,
+                    run_path,
+                    manifest,
+                    live_targets=live_targets,
+                    verified=verified,
+                )
             deleted.append(item)
         except (OSError, PathEscape, CleanupError) as exc:
             failures.append(dict(item, error=str(exc)))
@@ -585,6 +757,34 @@ def iter_run_dirs(runs_root):
             yield child
 
 
+def _hold_runner_lock(run_path):
+    """Take runner.lock for one cleanup pass. None when a runner already holds it."""
+    run_dir = str(Path(__file__).resolve().parents[1] / "run")
+    if run_dir not in sys.path:
+        sys.path.insert(0, run_dir)
+    from transactions import lock
+
+    lease = lock(
+        Path(run_path) / "runner.lock",
+        False,
+        {"pid": os.getpid()},
+        drive=Path(run_path).name,
+    )
+    try:
+        handle = lease.__enter__()
+    except BlockingIOError:
+        return None
+    fd = handle.fileno()
+    held = os.fstat(fd)
+    owner = {
+        "fd": fd,
+        "dev": held.st_dev,
+        "ino": held.st_ino,
+        "path": Path(run_path) / "runner.lock",
+    }
+    return lease, owner
+
+
 def cleanup(
     runs_root=None,
     run_id=None,
@@ -593,6 +793,7 @@ def cleanup(
     now=None,
     env=None,
     fetcher=None,
+    failed=False,
 ):
     cfg = config or load_config()
     if runs_root is None:
@@ -612,25 +813,53 @@ def cleanup(
             raise PathEscape(f"run directory must not be a symlink: {run_path}")
         if not (run_path / MANIFEST_NAME).is_file():
             continue
-        plan = plan_run(
-            run_path,
-            config=cfg,
-            now=now,
-            rollout=rollout,
-            runs_root=runs_root,
-            fetcher=fetcher,
-        )
-        result = apply_plan(plan, apply=apply)
+        if failed and load_manifest(run_path).get("encode_complete"):
+            continue
+        held_lock = _hold_runner_lock(run_path)
+        if held_lock is None:
+            plan = plan_run(
+                run_path,
+                config=cfg,
+                now=now,
+                rollout=rollout,
+                runs_root=runs_root,
+                fetcher=fetcher,
+                failed_cleanup=failed,
+            )
+            result = apply_plan(plan, apply=False)
+        else:
+            lease, owner = held_lock
+            try:
+                plan = plan_run(
+                    run_path,
+                    config=cfg,
+                    now=now,
+                    rollout=rollout,
+                    runs_root=runs_root,
+                    fetcher=fetcher,
+                    failed_cleanup=failed,
+                    locked=False,
+                )
+                result = apply_plan(plan, apply=apply, lock_owner=owner)
+            finally:
+                lease.__exit__(None, None, None)
         result["run_id"] = plan["run_id"]
         reports.append(result)
         if not result["ok"] or result["refused"]:
             ok = False
     weights = report_model_weights(cfg, now=now)
-    return {"ok": ok, "apply": apply, "runs": reports, "model_weights": weights}
+    return {
+        "ok": ok,
+        "apply": apply,
+        "failed": failed,
+        "runs": reports,
+        "model_weights": weights,
+    }
 
 
 def prune_expired_failed_scratch(runs_root, apply=False, config=None, now=None, env=None):
-    """On disk-pressure warn, delete expired failed-run scratch inside the work root."""
+    """Report failed-run scratch. Disk pressure never deletes it."""
+    apply = False
     cfg = config or load_config()
     runs_root = _authorize_root(runs_root, config=cfg, env=env)
     now = _now(now)

@@ -35,6 +35,7 @@ def empty_manifest(run_id, run_path, source_clips=None):
         "created": stamp(),
         "updated": stamp(),
         "status": "created",
+        "encode_complete": False,
         "source_clips": [str(p) for p in (source_clips or [])],
         "files": [],
         "export": None,

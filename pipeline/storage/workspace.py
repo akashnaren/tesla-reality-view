@@ -111,11 +111,13 @@ def prepare_run(
             "source_clips", []
         )
         manifest["status"] = "running"
+        manifest["encode_complete"] = False
         manifest["record_outputs"] = True
         save_manifest(path, manifest)
     else:
         manifest = empty_manifest(run_id, path, source_clips=clips)
         manifest["status"] = "running"
+        manifest["encode_complete"] = False
         manifest["record_outputs"] = True
         manifest["unknown_paths"] = preexisting
         save_manifest(path, manifest)
@@ -215,6 +217,7 @@ def mark_failed(run_path):
         return None
     manifest = load_manifest(run_path)
     manifest["status"] = "failed"
+    manifest["encode_complete"] = False
     return save_manifest(run_path, manifest)
 
 
@@ -230,5 +233,6 @@ def mark_encoded(run_path, only=None):
         return None
     manifest = load_manifest(run_path)
     manifest["status"] = "encoded"
+    manifest["encode_complete"] = True
     manifest["real_render"] = True
     return save_manifest(run_path, manifest)

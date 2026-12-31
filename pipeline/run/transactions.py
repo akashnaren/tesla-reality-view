@@ -187,10 +187,27 @@ def inherit_copied_ownership(source, dest):
                 record_written(copied)
 
 
+def _clear_encode_complete(root):
+    """A new stage generation is not a finished encode. Drop an earlier completion flag."""
+    root = Path(root)
+    run = root.parent
+    marker = run / "run-manifest.json"
+    if marker.is_symlink() or not marker.is_file():
+        return
+    _manifest_records()
+    from pipeline.storage.manifest import load_manifest, save_manifest
+
+    manifest = load_manifest(run)
+    if manifest.get("encode_complete"):
+        manifest["encode_complete"] = False
+        save_manifest(run, manifest)
+
+
 def begin(root, k, exclusions):
     source = root.resolve(strict=True)
     versions = source.parent
     dst = Path(tempfile.mkdtemp(prefix=root.name + "-" + k + "-", dir=versions))
+    _clear_encode_complete(root)
     excluded = set(exclusions) | {".retired"}
 
     def copy(p, out, rel):

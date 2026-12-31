@@ -440,7 +440,47 @@ def exclusions(root, k):
     return paths
 
 
+def ingest_frames_missing(root):
+    """True when an indexed ingest JPEG is gone. Cleanup may have removed it."""
+    root = Path(root)
+    data = root / "data" / "drive"
+    meta_path = data / "meta.json"
+    if not meta_path.is_file():
+        return False
+    meta = read(meta_path)
+    for camera in meta.get("cams") or []:
+        rows_path = data / "cams" / f"{camera}.json"
+        if not rows_path.is_file():
+            return False
+        for row in read(rows_path):
+            frame = data / "frames" / camera / f"{int(row['n']):06d}.jpg"
+            if not frame.is_file():
+                return True
+    frames = data / "frames"
+    return not frames.exists()
+
+
+def reextract_ingest_frames(root):
+    """Decode the source clips again. Resume uses this after cleanup removed frames."""
+    root = Path(root)
+    run_dir = str(Path(__file__).resolve().parent)
+    if run_dir not in sys.path:
+        sys.path.insert(0, run_dir)
+    # drive.py is imported both as a script and as pipeline.run.drive.
+    from raw import ingest
+
+    cwd = Path.cwd()
+    try:
+        os.chdir(root)
+        ingest()
+    finally:
+        os.chdir(cwd)
+
+
 def validate(root, k):
+    root = Path(root)
+    if k == "ingest" and ingest_frames_missing(root):
+        reextract_ingest_frames(root)
     signs = outputs(root, k)
     if k == "inventory":
         inv = read(root / "inventory.json")

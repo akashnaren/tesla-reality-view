@@ -78,8 +78,28 @@ class CleanupSafety(unittest.TestCase):
     def test_dry_run_default_does_not_delete(self):
         save_manifest(self.run, record_file(self.run, self.frame))
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        result = cleanup(runs_root=self.root, apply=False)
+        result = cleanup(runs_root=self.root, apply=False, fetcher=fetcher)
         self.assertTrue(self.frame.is_file())
         self.assertFalse(result["apply"])
         actions = result["runs"][0]["reported"]
@@ -88,8 +108,28 @@ class CleanupSafety(unittest.TestCase):
     def test_apply_deletes_scratch_after_clean_encode(self):
         save_manifest(self.run, record_file(self.run, self.frame))
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        result = cleanup(runs_root=self.root, apply=True)
+        result = cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertTrue(result["ok"])
         self.assertFalse(self.frame.exists())
         self.assertTrue(self.clip.is_file())
@@ -105,7 +145,7 @@ class CleanupSafety(unittest.TestCase):
         os.utime(self.frame, (old, old))
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True, now=time.time())
-        self.assertFalse(self.frame.exists())
+        self.assertTrue(self.frame.is_file())
         self.assertTrue(self.clip.is_file())
 
     def test_source_clip_inside_manifest_is_never_deleted(self):
@@ -129,8 +169,28 @@ class CleanupSafety(unittest.TestCase):
         save_manifest(self.run, record_file(self.run, link))
         refresh_manifest(self.run)
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertFalse(link.exists())
         self.assertTrue(outside.is_file())
         self.assertEqual(outside.read_bytes(), b"keep-me")
@@ -169,8 +229,29 @@ class CleanupSafety(unittest.TestCase):
                 raise OSError("simulated unlink failure")
             return real_unlink(path, *args, **kwargs)
 
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
+        refresh_manifest(self.run)
         with mock.patch("os.unlink", flaky):
-            result = cleanup(runs_root=self.root, apply=True)
+            result = cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertFalse(result["ok"])
         self.assertTrue(self.frame.is_file())
         self.assertFalse(other.exists())
@@ -465,8 +546,28 @@ class CleanupSafety(unittest.TestCase):
         )
         pose, road, atlas_hash, frames, tile = self._write_retained()
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertFalse(self.frame.exists())
         for path in (pose, road, atlas_hash, frames, tile):
             self.assertTrue(path.is_file(), path)
@@ -476,14 +577,34 @@ class CleanupSafety(unittest.TestCase):
         save_manifest(self.run, record_file(self.run, self.frame))
         pose, road, atlas_hash, frames, tile = self._write_retained()
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True, now=time.time())
+        cleanup(runs_root=self.root, apply=True, now=time.time(), fetcher=fetcher)
         self.assertTrue(tile.is_file())
         old = time.time() - 73 * 3600
         for path in (frames, tile):
             os.utime(path, (old, old))
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True, now=time.time())
+        cleanup(runs_root=self.root, apply=True, now=time.time(), fetcher=fetcher)
         self.assertFalse(frames.exists())
         self.assertFalse(tile.exists())
         self.assertTrue(pose.is_file())
@@ -491,7 +612,7 @@ class CleanupSafety(unittest.TestCase):
         for path in (pose, road, atlas_hash):
             os.utime(path, (aged, aged))
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True, now=time.time())
+        cleanup(runs_root=self.root, apply=True, now=time.time(), fetcher=fetcher)
         self.assertFalse(pose.exists())
         self.assertFalse(road.exists())
         self.assertFalse(atlas_hash.exists())
@@ -505,7 +626,7 @@ class CleanupSafety(unittest.TestCase):
         os.utime(self.frame, (old, old))
         refresh_manifest(self.run)
         cleanup(runs_root=self.root, apply=True, now=time.time())
-        self.assertFalse(self.frame.exists())
+        self.assertTrue(self.frame.is_file())
         self.assertTrue(pose.is_file())
         self.assertTrue(frames.is_file())
         self.assertTrue(tile.is_file())
@@ -518,8 +639,28 @@ class CleanupSafety(unittest.TestCase):
         other.parent.mkdir(parents=True)
         other.write_bytes(b"live-atlas")
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertTrue(pose.is_file())
         self.assertTrue(frames.is_file())
         self.assertTrue(tile.is_file())
@@ -528,7 +669,7 @@ class CleanupSafety(unittest.TestCase):
         os.utime(frames, (old, old))
         os.utime(tile, (old, old))
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True, now=time.time())
+        cleanup(runs_root=self.root, apply=True, now=time.time(), fetcher=fetcher)
         self.assertFalse(frames.exists())
         self.assertFalse(tile.exists())
         self.assertTrue(pose.is_file())
@@ -542,7 +683,7 @@ class CleanupSafety(unittest.TestCase):
         os.utime(self.frame, (old, old))
         refresh_manifest(self.run)
         prune_expired_failed_scratch(self.root, apply=True, now=time.time())
-        self.assertFalse(self.frame.exists())
+        self.assertTrue(self.frame.is_file())
         self.assertTrue(pose.is_file())
         self.assertTrue(frames.is_file())
         self.assertTrue(tile.is_file())
@@ -572,8 +713,28 @@ class CleanupSafety(unittest.TestCase):
         for name, data in kept.items():
             (self.run / name).write_bytes(data)
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         for name, data in kept.items():
             path = self.run / name
             self.assertTrue(path.is_file(), name)
@@ -586,8 +747,28 @@ class CleanupSafety(unittest.TestCase):
         for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
             (self.run / name).write_bytes(b"keep")
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         for name in (".env", "credentials.json", "token.json", "notes.txt", "manifest-abc.json"):
             self.assertTrue((self.run / name).is_file(), name)
         self.assertFalse(self.frame.exists())
@@ -597,8 +778,28 @@ class CleanupSafety(unittest.TestCase):
         with lock(self.run / "runner.lock", False, {"pid": os.getpid()}, drive="demo"):
             pass
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True, now=time.time() + 31 * 86400)
+        cleanup(runs_root=self.root, apply=True, now=time.time() + 31 * 86400, fetcher=fetcher)
         self.assertTrue((self.run / "run-manifest.json").is_file())
         self.assertFalse(self.frame.exists())
 
@@ -661,9 +862,33 @@ class CleanupSafety(unittest.TestCase):
         photo.write_bytes(b"user photo")
         refresh_manifest(self.run)
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        self._survive_apply(notes, b"late notes")
-        self._survive_apply(photo, b"user photo")
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
+            self.assertEqual(notes.read_bytes(), b"late notes")
+        for _ in range(2):
+            cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
+            self.assertEqual(photo.read_bytes(), b"user photo")
         self.assertFalse(self.frame.exists())
 
     def test_file_written_after_encode_before_refresh_survives_cleanup(self):
@@ -750,8 +975,28 @@ class CleanupSafety(unittest.TestCase):
         notes = self.run / "frames" / "notes.txt"
         notes.write_bytes(b"late notes")
         mark_encoded(self.run)
+        final = Path(self.tmp.name) / "final.mp4"
+        final.write_bytes(b"final-render-bytes")
+        export_final(self.run, final)
+        local = self.run / "export" / "final.mp4"
+        hashes = file_hashes(local)
+
+        def fetcher(file_id):
+            return {"id": "drive-file-1", "size": hashes["size"], "md5Checksum": hashes["md5"]}
+
+        verify_drive_proof(
+            self.run,
+            {
+                "id": "drive-file-1",
+                "parents": [FOLDER],
+                "trashed": False,
+                "size": str(hashes["size"]),
+                "md5Checksum": hashes["md5"],
+            },
+            fetcher=fetcher,
+        )
         refresh_manifest(self.run)
-        cleanup(runs_root=self.root, apply=True)
+        cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
         self.assertFalse(written.exists())
         self.assertEqual(declared.read_bytes(), b"declared-frame")
         self.assertEqual(notes.read_bytes(), b"late notes")
