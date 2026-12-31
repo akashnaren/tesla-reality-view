@@ -34,9 +34,8 @@ There are 6 cameras: front, back, left pillar, right pillar, left repeater, righ
 
 Two separate daytime drives:
 
-- [HW3 full video](https://drive.google.com/file/d/1wrJrFX9TF9QJ_LQ5OA2uNby5U-PCA5k6/view) — 59 s, 2560×720, 30 fps. Left half is the original front dashcam view; right half is the reconstruction.
-- [HW4 full video](https://drive.google.com/file/d/1bUQ0fuMbEUmO9TkYo1sT9xeVeZQVzrxu/view) — 30 s, 1440×900, 30 fps, reconstruction only.
-
+- [HW3 full video](https://drive.google.com/file/d/1wrJrFX9TF9QJ_LQ5OA2uNby5U-PCA5k6/view) 
+- [HW4 full video](https://drive.google.com/file/d/1bUQ0fuMbEUmO9TkYo1sT9xeVeZQVzrxu/view) 
 ## Run
 
 1. Use an Apple Silicon Mac.
