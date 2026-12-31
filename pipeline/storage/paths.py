@@ -456,6 +456,10 @@ def exclusive_replace_bytes(dest, data, root):
         raise
     finally:
         os.close(dir_fd)
+    # manifest imports this module, so the writer hook is loaded after the write.
+    from pipeline.storage.manifest import record_written
+
+    record_written(dest)
     return dest
 
 
@@ -627,6 +631,9 @@ def safe_append(path, root):
         with os.fdopen(fd, "a") as handle:
             fd = None
             yield handle
+        from pipeline.storage.manifest import record_written
+
+        record_written(path)
     finally:
         if fd is not None:
             os.close(fd)
@@ -656,6 +663,9 @@ def safe_open_write(path, root):
             os.fsync(handle.fileno())
         os.rename(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         os.fsync(dir_fd)
+        from pipeline.storage.manifest import record_written
+
+        record_written(path)
     except Exception:
         if fd is not None:
             os.close(fd)

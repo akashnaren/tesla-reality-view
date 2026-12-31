@@ -180,6 +180,12 @@ def verify_drive_proof(run_path, metadata, config=None, fetcher=None):
     manifest["checksum_gate_passes"] = 0
     manifest["status"] = "drive_verified" if verified else "drive_unverified"
     save_manifest(run_path, manifest)
+    if manifest.get("real_render"):
+        from pipeline.storage.cleanup import record_rollout_pass
+
+        record_rollout_pass(
+            run_path.parent, manifest["run_id"], real_render=True
+        )
     return record
 
 

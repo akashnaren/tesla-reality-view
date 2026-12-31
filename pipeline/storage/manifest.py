@@ -42,11 +42,36 @@ def empty_manifest(run_id, run_path, source_clips=None):
         "drive_proofs": [],
         "checksum_gate_passes": 0,
         "unknown_paths": [],
+        "record_outputs": True,
     }
 
 
-SECRET_NAMES = {".env", "credentials.json"}
-SECRET_GLOBS = ("*.pem", "credentials*.json", "token*.json", "keys", "keys.*")
+SECRET_NAMES = {
+    ".env",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ecdsa_sk",
+}
+SECRET_GLOBS = (
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.pkcs12",
+    "*.keystore",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+    "credentials*.json",
+    "token*.json",
+    "keys",
+    "keys.*",
+)
+OPEN_STATUSES = {"", "created", "running"}
 
 
 def is_secret_name(name):
@@ -54,6 +79,13 @@ def is_secret_name(name):
     if lowered in SECRET_NAMES or lowered.startswith(".env."):
         return True
     return any(fnmatch.fnmatch(lowered, pattern) for pattern in SECRET_GLOBS)
+
+
+def recording_open(manifest):
+    """True while refresh may record files the open run just wrote."""
+    if "record_outputs" in manifest:
+        return bool(manifest.get("record_outputs"))
+    return (manifest.get("status") or "") in OPEN_STATUSES
 
 
 def is_manifest_backup(relative):
@@ -124,10 +156,24 @@ def _file_record(run_path, file_path, kind, origin="pipeline"):
     }
 
 
+def retained_run_kind(relative):
+    """Stage hashes and alignment inputs stay past a clean encode."""
+    rel = relative.replace("\\", "/")
+    padded = f"/{rel}/"
+    if rel.startswith("work/run/stage-hashes/") or "/work/run/stage-hashes/" in padded:
+        return "stage_hash"
+    if rel.startswith("work/run/align-inputs/") or "/work/run/align-inputs/" in padded:
+        return "align_input"
+    return None
+
+
 def classify_kind(relative):
     rel = relative.replace("\\", "/")
     name = Path(rel).name.lower()
     suffix = Path(rel).suffix.lower()
+    retained = retained_run_kind(rel)
+    if retained:
+        return retained
     if rel == MANIFEST_NAME or rel.endswith(".log") or "/logs/" in f"/{rel}":
         return "log"
     if rel.startswith("releases/") or "/releases/" in f"/{rel}":
@@ -149,6 +195,100 @@ def classify_kind(relative):
     if "clip" in rel:
         return "scratch"
     return "intermediate"
+
+
+def record_written(file_path):
+    """Record a file the pipeline just wrote. A missing manifest is left alone.
+
+    A begin() data symlink is resolved so the recorded path is the real file
+    inside the run. A symlink leaf is left unrecorded.
+    """
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if path.name == MANIFEST_NAME or path.name.endswith(".tmp"):
+        return None
+    if path.is_symlink():
+        return None
+    for parent in path.parents:
+        marker = parent / MANIFEST_NAME
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        try:
+            recorded = path
+            try:
+                contain_path(path, parent, allow_leaf_symlink=True)
+            except PathEscape:
+                recorded = path.resolve()
+                if recorded.is_symlink() or not recorded.is_file():
+                    return None
+                contain_path(recorded, parent)
+            manifest = record_file(parent, recorded)
+            return save_manifest(parent, manifest)
+        except (PathEscape, OSError, FileNotFoundError, ValueError):
+            return None
+    return None
+
+
+def run_manifest_parent(file_path):
+    """Return the run directory whose manifest covers this path, if any."""
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    for parent in path.parents:
+        marker = parent / MANIFEST_NAME
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        return parent
+    return None
+
+
+def pipeline_wrote(file_path):
+    """True when this exact path is an unchanged pipeline record."""
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        recorded = path
+        for parent in path.parents:
+            marker = parent / MANIFEST_NAME
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            try:
+                contain_path(path, parent, allow_leaf_symlink=True)
+            except PathEscape:
+                recorded = path.resolve()
+                contain_path(recorded, parent)
+            manifest = load_manifest(parent)
+            rel = str(recorded.relative_to(parent))
+            for entry in manifest.get("files", []):
+                if entry.get("path") == rel and entry.get("origin") == "pipeline":
+                    return recorded_file_matches(recorded, entry)
+            return False
+    except (PathEscape, OSError, FileNotFoundError, ValueError):
+        return False
+    return False
+
+
+def refuse_unrecorded_write(file_path):
+    """Leave a preexisting file the pipeline did not record untouched.
+
+    A missing path may be written. A matching pipeline record may be rewritten.
+    A symlink is refused. Outside a run manifest, an existing regular file may
+    still be rewritten so fixture reruns keep working.
+    """
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if not (path.exists() or path.is_symlink()):
+        return False
+    if path.is_symlink():
+        raise FileExistsError(f"refusing to overwrite unrecorded file: {path}")
+    if run_manifest_parent(path) is not None and not pipeline_wrote(path):
+        raise FileExistsError(f"refusing to overwrite unrecorded file: {path}")
+    return True
 
 
 def record_file(run_path, file_path, kind=None, manifest=None):
@@ -251,13 +391,10 @@ def refresh_manifest(run_path, manifest=None):
             unknown.add(rel)
         elif prior and prior.get("origin") == "pipeline":
             origin = "pipeline"
-        elif prior is None and unknown:
-            # A directory adopted with unknown files does not claim later
-            # strangers either, unless the pipeline recorded them.
-            origin = "unknown"
-            unknown.add(rel)
         else:
-            origin = "pipeline"
+            # A folder scan never marks a file generated. Only record_file,
+            # called by the writer, sets pipeline ownership.
+            origin = "unknown"
         files.append(_file_record(run_path, path, classify_kind(rel), origin=origin))
     manifest["files"] = files
     manifest["unknown_paths"] = sorted(unknown)

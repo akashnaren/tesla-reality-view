@@ -10,5 +10,5 @@
   "source_clips": "never deleted",
   "work_root": "~/Library/Caches/tesla-reality-view/runs/<run_id>/",
   "work_root_status": "New runs write under this cache work root. Status still reads a leftover work/drives/<name> workspace if the cache run is absent.",
-  "disposal": "Cleanup lands in the storage stack. This workspace change deletes nothing."
+  "disposal": "Cleanup without --apply deletes nothing. --apply deletes only pipeline-created scratch files that pass hash or size and mtime checks. Unknown files, secret-looking files, run-manifest.json, and manifest backups stay. Final-video deletion stays report-only for the first two checksum-gate renders. Source clips are never deleted."
 }

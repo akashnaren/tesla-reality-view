@@ -19,6 +19,7 @@ COMMANDS = [
     [PY, "-m", "pipeline.storage.test_workspace"],
     [PY, "-m", "pipeline.storage.test_export"],
     [PY, "-m", "pipeline.storage.test_drive_proof"],
+    [PY, "-m", "pipeline.storage.test_cleanup"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr8"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr9"],
     [PY, "-m", "pipeline.common.epipolar_selftest"],

@@ -7,14 +7,20 @@ from pathlib import Path
 import av
 import cv2
 import numpy as np
-from pipeline.ingest.ingest import CAMS, parse_packet
+from pipeline.ingest.ingest import CAMS, finish_frame_write, parse_packet, prepare_frame_write
 from pipeline.ingest.ingest import main as index
+from pipeline.storage.manifest import record_written, refuse_unrecorded_write
 from pipeline.storage.paths import safe_mkdir, safe_write_text, write_root_for
 
 
 def write(path, obj):
     path = Path(path)
-    root = write_root_for(path if path.is_absolute() else Path.cwd() / path)
+    target = path if path.is_absolute() else Path.cwd() / path
+    # A verified begin() inventory symlink is replaced by safe_write. Any other
+    # symlink is refused there. An unrecorded regular file is left untouched.
+    if not target.is_symlink():
+        refuse_unrecorded_write(target)
+    root = write_root_for(target)
     if path.parent != Path("."):
         safe_mkdir(path.parent if path.is_absolute() else Path.cwd() / path.parent, root)
     payload = json.dumps(obj, allow_nan=False, separators=(",", ":"))
@@ -231,12 +237,14 @@ def ingest():
                         if not a - 0.25 <= t <= b + 0.25:
                             continue
                         path = out / f"{n:06d}.jpg"
+                        prepare_frame_write(path)
                         if not cv2.imwrite(
                             str(path),
                             fr.to_ndarray(format="bgr24"),
                             [cv2.IMWRITE_JPEG_QUALITY, 95],
                         ):
                             raise IOError(path)
+                        finish_frame_write(path, True)
                         local[c].append(
                             dict(sei, n=n, idx=idx - 1, pts=pts, clip=group["name"])
                         )
@@ -256,12 +264,14 @@ def ingest():
     ratio = meta["fps"] / fps
     shift = (meta["seq0"] - zero) / fps
     p = dest / "timeline.npz"
+    refuse_unrecorded_write(p)
     with np.load(p) as f:
         tl = dict(f)
     tl["t"] = tl["t"] * ratio + shift
     for k in ("x", "y"):
         tl[k] *= ratio
     np.savez(p, **tl)
+    record_written(p.resolve())
     for c in CAMS:
         p = dest / "cams" / f"{c}.json"
         rows = json.loads(p.read_text())
