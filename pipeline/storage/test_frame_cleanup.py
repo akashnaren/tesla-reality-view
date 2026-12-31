@@ -287,6 +287,47 @@ class FrameCleanup(unittest.TestCase):
         self.assertEqual(stale.read_bytes(), b"frame-jpeg")
         self.assertFalse(load_manifest(self.run).get("encode_complete"))
 
+    def _scratch_and_align(self):
+        scratch = self.run / "frames" / "0001.png"
+        scratch.parent.mkdir()
+        scratch.write_bytes(b"scratch-frame")
+        record_written(scratch)
+        align = self.run / "work" / "run" / "align-inputs" / "frames.json"
+        align.parent.mkdir(parents=True)
+        align.write_bytes(b"[]\n")
+        record_written(align)
+        return scratch, align
+
+    def test_only_run_keeps_scratch_and_align_inputs_after_verified_proof(self):
+        scratch, align = self._scratch_and_align()
+        mark_encoded(self.run, only="ingest")
+        self._prove()
+        refresh_manifest(self.run)
+        old = time.time() - 73 * 3600
+        os.utime(scratch, (old, old))
+        os.utime(align, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher, now=time.time())
+        self.assertEqual(scratch.read_bytes(), b"scratch-frame")
+        self.assertEqual(align.read_bytes(), b"[]\n")
+        self.assertFalse(load_manifest(self.run).get("encode_complete"))
+        self.assertTrue(self.clip.is_file())
+
+    def test_completed_run_and_verified_proof_clean_scratch_and_aged_align_inputs(self):
+        scratch, align = self._scratch_and_align()
+        mark_encoded(self.run)
+        self._prove()
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher)
+        self.assertFalse(scratch.exists())
+        self.assertEqual(align.read_bytes(), b"[]\n")
+        old = time.time() - 73 * 3600
+        os.utime(align, (old, old))
+        refresh_manifest(self.run)
+        cleanup(runs_root=self.root, apply=True, fetcher=self.fetcher, now=time.time())
+        self.assertFalse(align.exists())
+        self.assertTrue(self.clip.is_file())
+
     def test_ingest_validation_reextracts_cleaned_frames(self):
         root = self.run / "ingest-check"
         frames = root / "data" / "drive" / "frames" / "front"

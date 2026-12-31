@@ -4,8 +4,11 @@ Dry-run is the default. Pass apply=True to delete eligible scratch and
 intermediates. Final-video deletion stays report-only until config says
 otherwise and two checksum-gate renders have passed. Source TeslaCam clips
 are never deleted. Published scenes and live symlink targets are never deleted.
-After a full encode and a live Drive proof, cleanup removes extracted generation
-frames. A later resume re-extracts those frames from the source clips.
+A generated working file is deleted only after a full encode and a live
+re-verified Drive proof. Failed or incomplete runs keep every working file.
+`cleanup --failed` is the manual path for those leftovers. It stays a dry-run
+unless `--apply` is also passed, and it is never called by the runner.
+A later resume re-extracts cleaned frames from the source clips.
 """
 
 import fcntl
@@ -342,19 +345,19 @@ def record_still_matches(path, entry):
 
 
 def classify_action(
-    entry, manifest, config, now, rollout, verified=False, locked=False, file_verified=False
+    entry,
+    manifest,
+    config,
+    now,
+    rollout,
+    verified=False,
+    locked=False,
+    file_verified=False,
+    failed_cleanup=False,
 ):
     rel = entry.get("path") or ""
     kind = retained_run_kind(rel) or entry.get("kind") or "intermediate"
     name = Path(rel).name
-    status = manifest.get("status") or ""
-    encoded = status in {
-        "encoded",
-        "ready_for_drive",
-        "drive_verified",
-        "drive_unverified",
-    }
-    failed = status == "failed"
     age_h = _age_hours(entry.get("mtime"), now)
     age_d = _age_days(entry.get("mtime"), now)
 
@@ -375,14 +378,22 @@ def classify_action(
     if kind in KEEP_KINDS or rel.startswith("releases/") or "/releases/" in f"/{rel}":
         return "keep", "published scene retained"
 
+    if not manifest.get("encode_complete"):
+        if not failed_cleanup:
+            return "keep", "working file kept until a full encode finishes"
+        if locked:
+            return "keep", "runner.lock is present"
+    elif not verified:
+        return "keep", "working file kept until Drive proof re-verifies"
+
     if _generation_jpeg(rel) and kind == "frame":
         if locked:
             return "keep", "runner.lock is present"
-        if failed or not manifest.get("encode_complete"):
-            return "keep", "generation frame kept until a full encode finishes"
-        if verified:
+        if manifest.get("encode_complete") and verified:
             return "delete", "extracted frame deleted after verified export"
-        return "keep", "extracted frame kept until Drive proof"
+        if failed_cleanup and age_h >= config["ttl_failed_scratch_hours"]:
+            return "delete", "failed-run frame older than 24h"
+        return "keep", "extracted frame kept"
 
     if kind not in RETAINED_KINDS and (
         rel.startswith(".generations/") or "/.generations/" in f"/{rel}"
@@ -398,12 +409,9 @@ def classify_action(
         return "keep", "stage hash retained for 30 days"
 
     if kind == "align_input":
-        finished = encoded or failed
-        if finished and age_h >= config["ttl_align_inputs_hours"]:
+        if age_h >= config["ttl_align_inputs_hours"]:
             return "delete", "alignment inputs older than 72h"
-        if finished:
-            return "keep", "alignment inputs retained for 72h"
-        return "keep", "run still in progress"
+        return "keep", "alignment inputs retained for 72h"
 
     if kind == "final" or rel.startswith("export/"):
         if not file_verified:
@@ -416,22 +424,18 @@ def classify_action(
         return "delete", "Drive proof re-verified and rollout allows final-video delete"
 
     if kind in SCRATCH_KINDS:
-        if encoded:
-            return "delete", "scratch deleted after a clean encode"
-        if failed and age_h >= config["ttl_failed_scratch_hours"]:
-            return "delete", "failed-run scratch older than 24h"
-        if failed:
+        if not manifest.get("encode_complete"):
+            if age_h >= config["ttl_failed_scratch_hours"]:
+                return "delete", "failed-run scratch older than 24h"
             return "keep", "failed-run scratch retained for 24h"
-        return "keep", "run still in progress"
+        return "delete", "scratch deleted after a clean encode and verified export"
 
     if kind in CACHE_KINDS:
-        if manifest.get("cache_intermediates"):
+        if manifest.get("cache_intermediates") or not manifest.get("encode_complete"):
             if age_h >= config["ttl_cached_intermediates_hours"]:
                 return "delete", "cached intermediate older than 72h"
             return "keep", "cached intermediate within 72h TTL"
-        if verified:
-            return "delete", "intermediate deleted after Drive proof"
-        return "keep", "intermediate kept until Drive proof"
+        return "delete", "intermediate deleted after Drive proof"
 
     if kind in LOG_KINDS:
         if age_d >= config["ttl_logs_days"]:
@@ -478,7 +482,15 @@ def _authorize_root(runs_root, config=None, env=None):
     return authorize_runs_root(runs_root, config=config, env=env)
 
 
-def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetcher=None):
+def plan_run(
+    run_path,
+    config=None,
+    now=None,
+    rollout=None,
+    runs_root=None,
+    fetcher=None,
+    failed_cleanup=False,
+):
     cfg = config or load_config()
     run_path = Path(run_path)
     refuse_bot_box_root(run_path, config=cfg)
@@ -511,6 +523,7 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
             verified=verified,
             locked=locked,
             file_verified=file_verified,
+            failed_cleanup=failed_cleanup,
         )
         try:
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
@@ -537,7 +550,12 @@ def plan_run(run_path, config=None, now=None, rollout=None, runs_root=None, fetc
                 "bytes": entry.get("bytes") or 0,
             }
         )
-    if manifest.get("cache_intermediates") and not locked:
+    if (
+        manifest.get("cache_intermediates")
+        and not locked
+        and manifest.get("encode_complete")
+        and verified
+    ):
         actions = _apply_lru(actions, cfg)
     return {
         "run_id": manifest["run_id"],
@@ -669,6 +687,7 @@ def cleanup(
     now=None,
     env=None,
     fetcher=None,
+    failed=False,
 ):
     cfg = config or load_config()
     if runs_root is None:
@@ -688,6 +707,8 @@ def cleanup(
             raise PathEscape(f"run directory must not be a symlink: {run_path}")
         if not (run_path / MANIFEST_NAME).is_file():
             continue
+        if failed and load_manifest(run_path).get("encode_complete"):
+            continue
         plan = plan_run(
             run_path,
             config=cfg,
@@ -695,6 +716,7 @@ def cleanup(
             rollout=rollout,
             runs_root=runs_root,
             fetcher=fetcher,
+            failed_cleanup=failed,
         )
         result = apply_plan(plan, apply=apply)
         result["run_id"] = plan["run_id"]
@@ -702,11 +724,18 @@ def cleanup(
         if not result["ok"] or result["refused"]:
             ok = False
     weights = report_model_weights(cfg, now=now)
-    return {"ok": ok, "apply": apply, "runs": reports, "model_weights": weights}
+    return {
+        "ok": ok,
+        "apply": apply,
+        "failed": failed,
+        "runs": reports,
+        "model_weights": weights,
+    }
 
 
 def prune_expired_failed_scratch(runs_root, apply=False, config=None, now=None, env=None):
-    """On disk-pressure warn, delete expired failed-run scratch inside the work root."""
+    """Report failed-run scratch. Disk pressure never deletes it."""
+    apply = False
     cfg = config or load_config()
     runs_root = _authorize_root(runs_root, config=cfg, env=env)
     now = _now(now)
