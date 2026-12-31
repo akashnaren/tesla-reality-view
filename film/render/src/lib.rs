@@ -1,6 +1,6 @@
 //! Reality Splat: the journey. A documentary film of one day and night of rebuilding Tesla's Reality View from
 //! one drive's dashcam footage. Every shot is project footage, project data or a capture of the project's viewer;
-//! every number is a measurement from the project's reports (film/notes/facts.md).
+//! every number is a measurement from the project's reports.
 pub mod data;
 pub mod draw;
 pub mod kinds;

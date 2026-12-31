@@ -12,7 +12,7 @@ ENV='export PATH=$HOME/.cargo/bin:/opt/homebrew/bin:$PATH; cd ~/dev/reality-spla
 case "$1" in
   push)
     tmp=$(mktemp -d)
-    tar -C "$HERE" --exclude render/target --exclude 'render/media/*.ttf' -czf "$tmp/film-src.tgz" render sound viz conform.json conform.py deliver.sh STORYBOARD.md README.md notes work/data
+    tar -C "$HERE" --exclude render/target --exclude 'render/media/*.ttf' -czf "$tmp/film-src.tgz" render sound viz conform.json conform.py deliver.sh notes work/data
     ferry cp "$tmp/film-src.tgz" "anomastudio:$R/" >/dev/null
     ferry sh anomastudio "$ENV && tar -xzf film-src.tgz && rm film-src.tgz && mkdir -p render/media work/media work/audio work/review out"
     for f in "$HERE"/render/media/*.ttf; do ferry cp "$f" "anomastudio:$R/render/media/" >/dev/null; done

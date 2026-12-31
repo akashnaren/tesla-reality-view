@@ -140,7 +140,6 @@ def main():
             "road-transfer-audit.jpg",
         }:
             copy2(p, dest / p.name)
-    (RS / "pipeline/poses/REPORT.md").write_text(text)
     print("report written", flush=True)
 
 

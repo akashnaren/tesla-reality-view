@@ -71,8 +71,7 @@ for key, conf in [
     ),
 ]:
     (D / f"{key}.json").write_text(json.dumps(dict(base, name=key, **conf), indent=2))
-for f in ("run-cosmos.sh", "COSMOS.md"):
-    shutil.copyfile(Path(__file__).parent / f, D / f)
+shutil.copyfile(Path(__file__).parent / "run-cosmos.sh", D / "run-cosmos.sh")
 with zipfile.ZipFile(P / "cosmos-110-118.zip", "w") as arc:
     for f in sorted(D.iterdir()):
         arc.write(f, "streetnvs-cosmos/" + f.name)

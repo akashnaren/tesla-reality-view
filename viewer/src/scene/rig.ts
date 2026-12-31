@@ -1,4 +1,4 @@
-// Camera rig in the calib/rig.json format (PLAN.md). Used by the viewer's "from the cameras" mode and by
+// Camera rig in the calib/rig.json format. Used by the viewer's "from the cameras" mode and by
 // the synthetic scene generator's visibility model. Real scenes ship their own rig.json; these defaults are
 // plausible HW4 Model 3 placements measured by eye, not calibration.
 

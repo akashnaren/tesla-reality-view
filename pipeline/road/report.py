@@ -209,7 +209,6 @@ def run():
         "## Parked roll and the heading change near 150 s",
     ):
         text = text.replace(chr(10) + header, chr(10) * 2 + header)
-    (RS / "pipeline/road/REPORT.md").write_text(text)
     (PRODUCT / "REPORT.md").write_text(text.replace("](report/", "](debug/"))
     print("report ready", flush=True)
 

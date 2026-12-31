@@ -379,7 +379,7 @@ function addToManifest(out: string, entry: Record<string, unknown>) {
 }
 function writeManifest(out: string, entry: Record<string, unknown>) {
   const file = path.join(out, "manifest.json");
-  const m = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { about: "Shot library for the film, captured frame by frame from the viewer (viewer/tools/capture.ts; viewer/README.md, Capture).", shots: [] };
+  const m = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { about: "Shot library for the film, captured frame by frame from the viewer (viewer/tools/capture.ts).", shots: [] };
   m.shots = (m.shots as { id: string }[]).filter((s) => s.id !== entry.id);
   m.shots.push(entry);
   m.updated = new Date().toISOString();

@@ -1,4 +1,4 @@
-"""Export exactly the PLAN.md contract, figures, uncertainty and evidence report."""
+"""Export exactly the calibration contract, figures, uncertainty and evidence report."""
 
 from align import *
 from scipy.optimize import brentq

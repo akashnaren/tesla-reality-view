@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Component worker; run in the versioned Runpod image listed in PORT.md.
+# Component worker; run in the versioned Runpod image for this CUDA port.
 set -eu -o pipefail
 cd "$RS"
 mkdir -p bench/results third_party envs work/depth/{cache,report} maps/object-v3

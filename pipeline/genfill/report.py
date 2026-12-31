@@ -1,4 +1,4 @@
-"""Report images for pipeline/genfill/REPORT.md (each under 500 KB)."""
+"""Report images for the genfill stage (each under 500 KB)."""
 
 import sys
 from pathlib import Path
