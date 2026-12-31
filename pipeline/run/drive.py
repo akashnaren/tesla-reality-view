@@ -48,6 +48,7 @@ from pipeline.storage.paths import (
     safe_mkdir,
     safe_read_text,
     safe_write_text,
+    verified_pipeline_symlink,
 )
 from pipeline.storage.workspace import (
     locate_run,
@@ -152,7 +153,14 @@ ART = {
 def read(p):
     p = Path(p)
     if p.is_symlink():
-        raise ValueError(f"refusing to read a symlink: {p}")
+        # begin() links inventory.json into each generation. Only that verified
+        # in-run link may be read. Every other symlink stays refused.
+        target = None
+        if p.name == "inventory.json":
+            target = verified_pipeline_symlink(p, p.parent)
+        if target is None:
+            raise ValueError(f"refusing to read a symlink: {p}")
+        return json.loads(target.read_text())
     return json.loads(p.read_text())
 
 
