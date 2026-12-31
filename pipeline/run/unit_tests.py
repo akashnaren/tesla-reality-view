@@ -27,6 +27,7 @@ COMMANDS = [
     [PY, "-m", "pipeline.heldout.selftest"],
     [PY, "-m", "pipeline.poses.test_determinism"],
     [PY, "-m", "pipeline.run.test_stage_cache"],
+    [PY, "-m", "pipeline.run.test_ingest_validate"],
 ]
 
 
