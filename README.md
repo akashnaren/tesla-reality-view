@@ -56,7 +56,7 @@ On the HW4 drive in this README:
 
 - The front camera height was calibrated at 0.958 m. A constrained re-solve raised it to 1.45 m.
 - Custom Model Y body masks replaced the upstream Model 3 masks on all six cameras.
-- The road crossfall solve was ill-conditioned on a long straight heading. Least squares had a condition number of 38,746, and the offline roll reached 179.278° in absolute value. For this render the solve was regularized toward zero crossfall with road roll clamped to ±5°; that fix is not yet in this repository.
+- The road crossfall solve was ill-conditioned on a long straight heading. Least squares had a condition number of 38,746, and the offline roll reached 179.278° in absolute value. The solve is now regularized toward zero crossfall, with road roll clamped to ±5°.
 
 ![HW4 reconstruction with other cars passing](docs/media/hw4-moving-traffic.gif)
 
