@@ -22,6 +22,7 @@ COMMANDS = [
     [PY, "-m", "pipeline.storage.test_cleanup"],
     [PY, "-m", "pipeline.storage.test_frame_cleanup"],
     [PY, "-m", "pipeline.storage.test_failed_cleanup"],
+    [PY, "-m", "pipeline.storage.test_cleanup_lock"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr8"],
     [PY, "-m", "pipeline.groundtex.test_atlas_pr9"],
     [PY, "-m", "pipeline.common.epipolar_selftest"],
@@ -30,6 +31,7 @@ COMMANDS = [
     [PY, "-m", "pipeline.poses.test_determinism"],
     [PY, "-m", "pipeline.run.test_stage_cache"],
     [PY, "-m", "pipeline.run.test_ingest_validate"],
+    [PY, "-m", "pipeline.run.test_ingest_reextract"],
 ]
 
 

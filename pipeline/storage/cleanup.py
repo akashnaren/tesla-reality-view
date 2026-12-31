@@ -14,6 +14,7 @@ A later resume re-extracts cleaned frames from the source clips.
 import fcntl
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -490,6 +491,7 @@ def plan_run(
     runs_root=None,
     fetcher=None,
     failed_cleanup=False,
+    locked=None,
 ):
     cfg = config or load_config()
     run_path = Path(run_path)
@@ -503,7 +505,8 @@ def plan_run(
     now = _now(now)
     rollout = rollout or {"checksum_gate_passes": 0, "runs": []}
     verified = proof_is_current(run_path, config=cfg, fetcher=fetcher)
-    locked = runner_lock_held(run_path, config=cfg, now=now)
+    if locked is None:
+        locked = runner_lock_held(run_path, config=cfg, now=now)
     live_targets = live_symlink_targets(run_path, manifest.get("run_id"))
     actions = []
     for entry in manifest.get("files") or []:
@@ -679,6 +682,26 @@ def iter_run_dirs(runs_root):
             yield child
 
 
+def _hold_runner_lock(run_path):
+    """Take runner.lock for one cleanup pass. None when a runner already holds it."""
+    run_dir = str(Path(__file__).resolve().parents[1] / "run")
+    if run_dir not in sys.path:
+        sys.path.insert(0, run_dir)
+    from transactions import lock
+
+    lease = lock(
+        Path(run_path) / "runner.lock",
+        False,
+        {"pid": os.getpid()},
+        drive=Path(run_path).name,
+    )
+    try:
+        lease.__enter__()
+    except BlockingIOError:
+        return None
+    return lease
+
+
 def cleanup(
     runs_root=None,
     run_id=None,
@@ -709,16 +732,33 @@ def cleanup(
             continue
         if failed and load_manifest(run_path).get("encode_complete"):
             continue
-        plan = plan_run(
-            run_path,
-            config=cfg,
-            now=now,
-            rollout=rollout,
-            runs_root=runs_root,
-            fetcher=fetcher,
-            failed_cleanup=failed,
-        )
-        result = apply_plan(plan, apply=apply)
+        lease = _hold_runner_lock(run_path)
+        if lease is None:
+            plan = plan_run(
+                run_path,
+                config=cfg,
+                now=now,
+                rollout=rollout,
+                runs_root=runs_root,
+                fetcher=fetcher,
+                failed_cleanup=failed,
+            )
+            result = apply_plan(plan, apply=apply)
+        else:
+            try:
+                plan = plan_run(
+                    run_path,
+                    config=cfg,
+                    now=now,
+                    rollout=rollout,
+                    runs_root=runs_root,
+                    fetcher=fetcher,
+                    failed_cleanup=failed,
+                    locked=False,
+                )
+                result = apply_plan(plan, apply=apply)
+            finally:
+                lease.__exit__(None, None, None)
         result["run_id"] = plan["run_id"]
         reports.append(result)
         if not result["ok"] or result["refused"]:
