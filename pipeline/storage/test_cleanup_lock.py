@@ -111,6 +111,37 @@ class CleanupLock(unittest.TestCase):
         self.assertFalse(self.frame.exists())
         self.assertTrue(self.clip.is_file())
 
+    def test_lock_release_mid_pass_stops_further_deletes(self):
+        second = self.run / "frames" / "0002.png"
+        second.write_bytes(b"frame-two")
+        record_written(second)
+        mark_encoded(self.run)
+        fetcher = self._prove()
+        refresh_manifest(self.run)
+        real_unlink = os.unlink
+        released = []
+
+        def release_after_first(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if not released:
+                released.append(path)
+                lock_path = str(self.run / "runner.lock")
+                for fd_name in os.listdir("/proc/self/fd"):
+                    try:
+                        target = os.readlink(f"/proc/self/fd/{fd_name}")
+                    except OSError:
+                        continue
+                    if target == lock_path:
+                        fcntl.flock(int(fd_name), fcntl.LOCK_UN)
+            return result
+
+        with mock.patch("os.unlink", release_after_first):
+            cleanup(runs_root=self.root, apply=True, fetcher=fetcher)
+        self.assertEqual(len(released), 1)
+        remaining = [path for path in (self.frame, second) if path.exists()]
+        self.assertEqual(len(remaining), 1)
+        self.assertTrue(self.clip.is_file())
+
     def test_runner_lock_still_blocks_apply(self):
         mark_encoded(self.run)
         fetcher = self._prove()

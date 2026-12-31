@@ -589,7 +589,21 @@ def _apply_lru(actions, config):
     return actions
 
 
-def apply_plan(plan, apply=False):
+def _runner_lock_still_held(run_path):
+    """True only while this process still holds runner.lock."""
+    fd = os.open(str(Path(run_path) / "runner.lock"), os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def apply_plan(plan, apply=False, require_lock=False):
     run_path = Path(plan["run_path"])
     if run_path.is_symlink():
         raise PathEscape(f"run directory must not be a symlink: {run_path}")
@@ -601,6 +615,7 @@ def apply_plan(plan, apply=False):
     kept = []
     refused = []
     failures = []
+    lock_lost = False
     for item in plan["actions"]:
         path = run_path / item["path"]
         item_path = item["path"]
@@ -618,6 +633,10 @@ def apply_plan(plan, apply=False):
             continue
         if not apply:
             reported.append(dict(item, action="dry-run"))
+            continue
+        if require_lock and (lock_lost or not _runner_lock_still_held(run_path)):
+            lock_lost = True
+            kept.append(dict(item, action="keep", reason="runner.lock was released"))
             continue
         try:
             if Path(item["path"]).is_absolute() or ".." in Path(item["path"]).parts:
@@ -743,7 +762,7 @@ def cleanup(
                 fetcher=fetcher,
                 failed_cleanup=failed,
             )
-            result = apply_plan(plan, apply=apply)
+            result = apply_plan(plan, apply=False)
         else:
             try:
                 plan = plan_run(
@@ -756,7 +775,7 @@ def cleanup(
                     failed_cleanup=failed,
                     locked=False,
                 )
-                result = apply_plan(plan, apply=apply)
+                result = apply_plan(plan, apply=apply, require_lock=True)
             finally:
                 lease.__exit__(None, None, None)
         result["run_id"] = plan["run_id"]
