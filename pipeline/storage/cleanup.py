@@ -14,6 +14,7 @@ A later resume re-extracts cleaned frames from the source clips.
 import fcntl
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -589,21 +590,71 @@ def _apply_lru(actions, config):
     return actions
 
 
-def _runner_lock_still_held(run_path):
-    """True only while this process still holds runner.lock."""
-    fd = os.open(str(Path(run_path) / "runner.lock"), os.O_RDWR)
+def _fd_holds_flock(fd, ino):
+    """True only when this descriptor still holds the flock. None if unknown."""
+    info = Path(f"/proc/self/fdinfo/{fd}")
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        text = info.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("lock:") and "FLOCK" in line and f":{ino} " in line:
             return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    return False
+
+
+def _lock_path_is_free(path):
+    """True when a child process can take runner.lock right now."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            os._exit(2)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os._exit(1)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os._exit(0)
+        finally:
+            os.close(fd)
+    _pid, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def _cleanup_owns_runner_lock(owner):
+    """True only while cleanup's own fd still holds the same runner.lock inode."""
+    if owner is None:
         return False
-    finally:
-        os.close(fd)
+    path = owner["path"]
+    try:
+        path_stat = os.lstat(path)
+        fd_stat = os.fstat(owner["fd"])
+    except OSError:
+        return False
+    if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
+        return False
+    if (path_stat.st_dev, path_stat.st_ino) != (owner["dev"], owner["ino"]):
+        return False
+    if (fd_stat.st_dev, fd_stat.st_ino) != (owner["dev"], owner["ino"]):
+        return False
+    held = _fd_holds_flock(owner["fd"], owner["ino"])
+    if held is not None:
+        return held
+    if _lock_path_is_free(path):
+        return False
+    try:
+        fcntl.flock(owner["fd"], fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError:
+        return False
+    return True
 
 
-def apply_plan(plan, apply=False, require_lock=False):
+def apply_plan(plan, apply=False, lock_owner=None):
     run_path = Path(plan["run_path"])
     if run_path.is_symlink():
         raise PathEscape(f"run directory must not be a symlink: {run_path}")
@@ -616,6 +667,7 @@ def apply_plan(plan, apply=False, require_lock=False):
     refused = []
     failures = []
     lock_lost = False
+    require_lock = lock_owner is not None
     for item in plan["actions"]:
         path = run_path / item["path"]
         item_path = item["path"]
@@ -634,7 +686,7 @@ def apply_plan(plan, apply=False, require_lock=False):
         if not apply:
             reported.append(dict(item, action="dry-run"))
             continue
-        if require_lock and (lock_lost or not _runner_lock_still_held(run_path)):
+        if require_lock and (lock_lost or not _cleanup_owns_runner_lock(lock_owner)):
             lock_lost = True
             kept.append(dict(item, action="keep", reason="runner.lock was released"))
             continue
@@ -654,6 +706,10 @@ def apply_plan(plan, apply=False, require_lock=False):
                     raise CleanupError(
                         f"refusing to delete changed file: {item['path']}"
                     )
+                if require_lock and not _cleanup_owns_runner_lock(lock_owner):
+                    lock_lost = True
+                    kept.append(dict(item, action="keep", reason="runner.lock was released"))
+                    continue
                 safe_delete(
                     path,
                     run_path,
@@ -715,10 +771,18 @@ def _hold_runner_lock(run_path):
         drive=Path(run_path).name,
     )
     try:
-        lease.__enter__()
+        handle = lease.__enter__()
     except BlockingIOError:
         return None
-    return lease
+    fd = handle.fileno()
+    held = os.fstat(fd)
+    owner = {
+        "fd": fd,
+        "dev": held.st_dev,
+        "ino": held.st_ino,
+        "path": Path(run_path) / "runner.lock",
+    }
+    return lease, owner
 
 
 def cleanup(
@@ -751,8 +815,8 @@ def cleanup(
             continue
         if failed and load_manifest(run_path).get("encode_complete"):
             continue
-        lease = _hold_runner_lock(run_path)
-        if lease is None:
+        held_lock = _hold_runner_lock(run_path)
+        if held_lock is None:
             plan = plan_run(
                 run_path,
                 config=cfg,
@@ -764,6 +828,7 @@ def cleanup(
             )
             result = apply_plan(plan, apply=False)
         else:
+            lease, owner = held_lock
             try:
                 plan = plan_run(
                     run_path,
@@ -775,7 +840,7 @@ def cleanup(
                     failed_cleanup=failed,
                     locked=False,
                 )
-                result = apply_plan(plan, apply=apply, require_lock=True)
+                result = apply_plan(plan, apply=apply, lock_owner=owner)
             finally:
                 lease.__exit__(None, None, None)
         result["run_id"] = plan["run_id"]

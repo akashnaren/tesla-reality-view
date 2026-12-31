@@ -4,6 +4,7 @@ import fcntl
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +17,7 @@ from pipeline.storage.drive_proof import verify_drive_proof
 from pipeline.storage.export import export_final
 from pipeline.storage.hashes import file_hashes
 from pipeline.storage.manifest import record_written, refresh_manifest
-from pipeline.storage.workspace import mark_encoded, prepare_run
+from pipeline.storage.workspace import mark_encoded, mark_failed, prepare_run
 
 GB = 1024 ** 3
 FOLDER = "1BSIyv2Bo5FGz_hoFWsT9-UBQt_Vvqypg"
@@ -141,6 +142,120 @@ class CleanupLock(unittest.TestCase):
         remaining = [path for path in (self.frame, second) if path.exists()]
         self.assertEqual(len(remaining), 1)
         self.assertTrue(self.clip.is_file())
+
+    def _release_cleanup_lock(self, run):
+        lock_path = str(run / "runner.lock")
+        for fd_name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd_name}")
+            except OSError:
+                continue
+            if target == lock_path or target == lock_path + " (deleted)":
+                fcntl.flock(int(fd_name), fcntl.LOCK_UN)
+
+    def _pair(self, run):
+        first = run / "frames" / "0001.png"
+        if not first.exists():
+            first.parent.mkdir(exist_ok=True)
+            first.write_bytes(b"frame")
+            record_written(first)
+        second = run / "frames" / "0002.png"
+        second.write_bytes(b"frame-two")
+        record_written(second)
+        return first, second
+
+    def _assert_steal_keeps_rest(self, run, steal, failed):
+        first, second = self._pair(run)
+        fetcher = None
+        if failed:
+            mark_failed(run)
+            old = time.time() - 25 * 3600
+            os.utime(first, (old, old))
+            os.utime(second, (old, old))
+            refresh_manifest(run)
+        else:
+            mark_encoded(run)
+            fetcher = self._prove()
+            refresh_manifest(run)
+        real_unlink = os.unlink
+        deleted = []
+        held = []
+
+        def watching(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            name = Path(path).name
+            if name in (first.name, second.name) and not deleted:
+                deleted.append(first if name == first.name else second)
+                self._release_cleanup_lock(run)
+                held.append(steal(run))
+            return result
+
+        with mock.patch("os.unlink", watching):
+            cleanup(
+                runs_root=self.root,
+                apply=True,
+                failed=failed,
+                fetcher=fetcher,
+                now=time.time(),
+            )
+        for fd in held:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        self.assertEqual(len(deleted), 1)
+        leftover = second if deleted[0] == first else first
+        expected = b"frame-two" if leftover == second else b"frame"
+        self.assertEqual(leftover.read_bytes(), expected)
+        self.assertTrue(self.clip.is_file())
+
+    def _failed_run(self):
+        return prepare_run(
+            "failed-demo",
+            footage=self.footage,
+            root=self.root,
+            usage=ok_usage(),
+            estimated_working_space=1,
+        )["path"]
+
+    def _steal_same_file(self, run):
+        fd = os.open(str(run / "runner.lock"), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def _steal_replaced_file(self, run):
+        lock_path = run / "runner.lock"
+        lock_path.unlink()
+        lock_path.write_bytes(b"replacement")
+        fd = os.open(str(lock_path), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def _steal_symlink_decoy(self, run):
+        decoy = Path(self.tmp.name) / f"{run.name}-decoy.lock"
+        decoy.write_bytes(b"decoy")
+        fd = os.open(str(decoy), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_path = run / "runner.lock"
+        lock_path.unlink()
+        lock_path.symlink_to(decoy)
+        return fd
+
+    def test_same_file_relock_stops_automatic_and_failed_apply(self):
+        self._assert_steal_keeps_rest(self.run, self._steal_same_file, failed=False)
+        self._assert_steal_keeps_rest(
+            self._failed_run(), self._steal_same_file, failed=True
+        )
+
+    def test_replaced_lock_file_stops_automatic_and_failed_apply(self):
+        self._assert_steal_keeps_rest(self.run, self._steal_replaced_file, failed=False)
+        self._assert_steal_keeps_rest(
+            self._failed_run(), self._steal_replaced_file, failed=True
+        )
+
+    def test_symlink_lock_decoy_stops_automatic_and_failed_apply(self):
+        self._assert_steal_keeps_rest(self.run, self._steal_symlink_decoy, failed=False)
+        self._assert_steal_keeps_rest(
+            self._failed_run(), self._steal_symlink_decoy, failed=True
+        )
 
     def test_runner_lock_still_blocks_apply(self):
         mark_encoded(self.run)
