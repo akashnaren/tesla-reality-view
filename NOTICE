@@ -8,7 +8,7 @@ The author's own images, videos and documents in this repository (renders, scree
 Images that show generated frames or other model outputs may also be subject to those models' terms.
 
 This repository is a modified copy of dashsplat by Ryan Vogel, based on commit 56c652f.
-The modifications adapt the pipeline to four dashcam cameras and add a second ego-car model.
+The modifications adapt the pipeline to four (HW3) or six (HW4) dashcam cameras and add a second ego-car model.
 
 viewer/public/models/model3.glb
 "2024 Tesla Model 3" by RBLXSupercars (https://sketchfab.com/RBLXSupercars)
