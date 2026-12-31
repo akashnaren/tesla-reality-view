@@ -115,6 +115,31 @@ class RoadCrossfall(unittest.TestCase):
             msg=f"clamp case peak {peak:.4f} deg, expected <= 5",
         )
 
+    def test_ridge_pulls_a_poorly_determined_segment_toward_zero(self):
+        # Nearly straight 200 m drive. Pitch and roll vary while height stays
+        # flat, so the lateral system is poorly determined. Plain least squares
+        # overshoots to the clamp; the ridge keeps the roll well below 1 deg.
+        n, length = 400, 200.0
+        s = np.linspace(0.0, length, n)
+        yaw = 1e-4 * (s / length)
+        pitch = np.deg2rad(4.0) * np.sin(2.0 * np.pi * s / (length / 3.0))
+        roll = np.deg2rad(6.0) * np.sin(2.0 * np.pi * s / (length / 4.0))
+        ctx, F, t, T = _drive(n, length, yaw, roll)
+        # _drive stores zero pitch. Rebuild the pose with the varying pitch.
+        T = T.copy()
+        T[:, :3, :3] = _zyx(yaw, pitch, roll)
+        ro = _offline_roll(ctx, F, t, T)
+        peak = float(np.max(np.abs(np.rad2deg(ro))))
+        self.assertTrue(np.isfinite(ro).all(), "poorly determined roll is not finite")
+        self.assertLess(
+            peak,
+            1.0,
+            msg=(
+                f"poorly determined peak roll {peak:.4f} deg, "
+                "expected the ridge to keep it under 1 deg"
+            ),
+        )
+
     def test_constant_crossfall_on_straight_road_removed_as_global_tilt(self):
         n, length = 800, 400.0
         yaw = np.zeros(n)
